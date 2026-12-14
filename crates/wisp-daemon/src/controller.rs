@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,7 @@ use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAU
 use crate::watcher::ConfigWatcher;
 
 const WINDOW_CLASS: &str = "WispDaemonControllerWindow";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 2;
 pub const WM_APP_QUIT: u32 = WM_APP + 3;
@@ -151,6 +153,7 @@ impl ControllerState {
         match Command::new(&ui_exe)
             .arg("--config")
             .arg(&self.config_path)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
         {
             Ok(child) => info!("launched settings UI (pid={})", child.id()),

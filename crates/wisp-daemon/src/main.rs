@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod controller;
 mod diagnostics;
 mod logging;
@@ -95,10 +97,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    logging::init_logging(&config.general.log_level);
+    let mirror_stderr = cfg!(debug_assertions) || cli.smoke_test || cli.soak_test;
+    logging::init_logging(&config.general.log_level, mirror_stderr);
     info!(
         version = env!("CARGO_PKG_VERSION"),
         dpi_per_monitor_v2 = dpi_v2_ok,
+        log_file = %logging::log_file_path().display(),
         config = %cli.config_path.display(),
         "starting wisp daemon"
     );

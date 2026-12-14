@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! On-demand separate-process native Win32 Settings UI for `wisp`.
 //!
 //! Zero Chromium/Electron/WebView2. Launches on demand from the tray menu, writes `wisp.toml`
