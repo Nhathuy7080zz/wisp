@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use tracing::{error, info, warn};
@@ -19,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 use wisp_core::win32::{OwnedHwnd, wide_null};
 use wisp_core::{PauseReason, PauseState, WispConfig};
+use wisp_pause::PauseMonitor;
 
 use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayIcon};
 use crate::watcher::ConfigWatcher;
@@ -27,6 +29,7 @@ const WINDOW_CLASS: &str = "WispDaemonControllerWindow";
 pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 2;
 pub const WM_APP_QUIT: u32 = WM_APP + 3;
+pub const WM_APP_PAUSE_CHANGED: u32 = WM_APP + 4;
 
 /// Runtime options passed from CLI.
 #[derive(Debug, Clone)]
@@ -39,8 +42,11 @@ struct ControllerState {
     config_path: PathBuf,
     config: WispConfig,
     pause_state: PauseState,
+    manual_paused: bool,
+    pending_pause_state: Arc<Mutex<Option<PauseState>>>,
     taskbar_created_msg: u32,
     tray: Option<TrayIcon>,
+    pause_monitor: Option<PauseMonitor>,
 }
 
 impl ControllerState {
@@ -51,15 +57,28 @@ impl ControllerState {
         }
     }
 
-    fn toggle_manual_pause(&mut self) {
-        self.pause_state = if self.pause_state.is_paused() {
-            PauseState::Running
-        } else {
-            PauseState::Paused(PauseReason::Manual)
-        };
-        info!("pause state changed: {:?}", self.pause_state);
+    fn apply_pause_state(&mut self, next: PauseState) {
+        if self.pause_state == next {
+            return;
+        }
+        info!("effective pause state changed: {:?}", next);
+        self.pause_state = next;
         if let Some(tray) = &self.tray {
             tray.update_tooltip(&self.tooltip());
+        }
+    }
+
+    fn toggle_manual_pause(&mut self) {
+        self.manual_paused = !self.manual_paused;
+        if let Some(monitor) = &self.pause_monitor {
+            monitor.set_manual_paused(self.manual_paused);
+        } else {
+            let next = if self.manual_paused {
+                PauseState::Paused(PauseReason::Manual)
+            } else {
+                PauseState::Running
+            };
+            self.apply_pause_state(next);
         }
     }
 
@@ -71,6 +90,9 @@ impl ControllerState {
                         "reloaded configuration from '{}'",
                         self.config_path.display()
                     );
+                    if let Some(monitor) = &self.pause_monitor {
+                        monitor.update_config(new_cfg.pause.clone());
+                    }
                     self.config = new_cfg;
                 }
             }
@@ -188,18 +210,41 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
     let hwnd = OwnedHwnd::new(raw_hwnd).context("CreateWindowExW returned null HWND")?;
     let _wts_guard = WtsSessionGuard::register(hwnd.raw());
 
-    let initial_pause = if initial_config.general.start_paused {
+    let initial_manual = initial_config.general.start_paused;
+    let initial_pause = if initial_manual {
         PauseState::Paused(PauseReason::Manual)
     } else {
         PauseState::Running
     };
+    let pending_pause_state = Arc::new(Mutex::new(None));
 
+    let pause_cfg = initial_config.pause.clone();
+    let pending_clone = Arc::clone(&pending_pause_state);
+    let controller_hwnd_raw = hwnd.raw().0 as usize;
+    let pause_monitor = PauseMonitor::start(pause_cfg, initial_manual, move |new_state| {
+        if let Ok(mut guard) = pending_clone.lock() {
+            *guard = Some(new_state);
+        }
+        let target = HWND(controller_hwnd_raw as *mut core::ffi::c_void);
+        // SAFETY: PostMessageW is thread-safe and wakes the controller message loop.
+        let _ = unsafe { PostMessageW(Some(target), WM_APP_PAUSE_CHANGED, WPARAM(0), LPARAM(0)) };
+    })
+    .context("failed to start pause monitor")?;
+
+    let live_pause = pause_monitor.current_state();
     let state = Box::new(RefCell::new(ControllerState {
         config_path: options.config_path.clone(),
         config: initial_config,
-        pause_state: initial_pause,
+        pause_state: if live_pause.is_paused() {
+            live_pause
+        } else {
+            initial_pause
+        },
+        manual_paused: initial_manual,
+        pending_pause_state,
         taskbar_created_msg,
         tray: None,
+        pause_monitor: Some(pause_monitor),
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -238,12 +283,14 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         }
     }
 
-    // Drop TrayIcon and detach user-data pointer BEFORE dropping `OwnedHwnd` and reclaiming `state_ptr`.
+    // Drop engines & TrayIcon and detach user-data pointer BEFORE dropping `OwnedHwnd` and reclaiming `state_ptr`.
     // SAFETY: Message loop has exited, so WndProc will not dereference `state_ptr` once cleared.
     unsafe {
         SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, 0);
         let boxed = Box::from_raw(state_ptr);
-        boxed.borrow_mut().tray = None;
+        let mut st = boxed.borrow_mut();
+        st.pause_monitor = None;
+        st.tray = None;
     }
     drop(hwnd);
 
@@ -292,6 +339,18 @@ unsafe extern "system" fn controller_wnd_proc(
                 cell.borrow_mut().reload_config();
                 return LRESULT(0);
             }
+            WM_APP_PAUSE_CHANGED => {
+                let pending = cell
+                    .borrow()
+                    .pending_pause_state
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(next_state) = pending {
+                    cell.borrow_mut().apply_pause_state(next_state);
+                }
+                return LRESULT(0);
+            }
             WM_APP_QUIT => {
                 // SAFETY: PostQuitMessage terminates GetMessageW cleanly.
                 unsafe { PostQuitMessage(0) };
@@ -313,6 +372,9 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             WM_DISPLAYCHANGE => {
                 info!("WM_DISPLAYCHANGE received; display topology updated");
+                if let Some(monitor) = &cell.borrow().pause_monitor {
+                    monitor.trigger_reconcile();
+                }
                 return LRESULT(0);
             }
             WM_POWERBROADCAST => {

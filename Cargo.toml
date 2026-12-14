@@ -29,6 +29,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 windows = "0.101"
 
 wisp-core = { path = "crates/wisp-core" }
+wisp-pause = { path = "crates/wisp-pause" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

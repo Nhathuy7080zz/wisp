@@ -677,11 +677,18 @@ dependencies = [
  "tracing-subscriber",
  "windows",
  "wisp-core",
+ "wisp-pause",
 ]
 
 [[package]]
 name = "wisp-pause"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tracing",
+ "windows",
+ "wisp-core",
+]
 
 [[package]]
 name = "wisp-taskbar"

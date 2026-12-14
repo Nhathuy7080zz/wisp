@@ -16,6 +16,7 @@ notify.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wisp-core = { workspace = true, features = ["win32"] }
+wisp-pause.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
