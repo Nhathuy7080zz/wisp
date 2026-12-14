@@ -610,8 +610,9 @@ fn query_window_rect(hwnd: HWND) -> Option<Rect> {
             std::mem::size_of::<RECT>() as u32,
         )
     }
-    .is_ok()
-        || unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok();
+    .is_ok();
+    // SAFETY: Fallback GetWindowRect writes bounding rect into `rect` when DWM attribute fails.
+    let ok = ok || unsafe { GetWindowRect(hwnd, &raw mut rect) }.is_ok();
 
     if ok {
         Some(Rect::new(rect.left, rect.top, rect.right, rect.bottom))

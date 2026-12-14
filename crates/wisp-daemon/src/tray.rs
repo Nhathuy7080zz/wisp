@@ -109,6 +109,7 @@ impl TrayIcon {
                 None,
             )
         };
+        // SAFETY: Posts WM_NULL per TrackPopupMenuEx docs to ensure clean menu dismissal.
         let _ = unsafe { PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
         Ok(())
     }

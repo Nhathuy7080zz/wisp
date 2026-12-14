@@ -270,6 +270,7 @@ impl ZeroCopyVideoDecoder {
             warn!("MF_MT_FRAME_SIZE unavailable on current media type");
         }
 
+        // SAFETY: Queries packed rational frame rate (num/den) from current video media type.
         if let Ok(packed_fps) = unsafe { current.GetUINT64(&MF_MT_FRAME_RATE) } {
             let num = packed_fps >> 32;
             let den = packed_fps & 0xFFFF_FFFF;

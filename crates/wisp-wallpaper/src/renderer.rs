@@ -146,11 +146,13 @@ impl D3D11Presenter {
                 "MFCreateDXGIDeviceManager returned null".into(),
             )
         })?;
+        // SAFETY: Registers our hardware D3D11 device with IMFDXGIDeviceManager using `reset_token`.
         unsafe {
             dxgi_manager
                 .ResetDevice(&device, reset_token)
                 .map_err(|e| WallpaperError::win("IMFDXGIDeviceManager::ResetDevice", e))?;
         }
+        // SAFETY: Opens a DXGI device handle closed cleanly on Drop via CloseDeviceHandle.
         let dxgi_device_handle = unsafe { dxgi_manager.OpenDeviceHandle() }
             .map_err(|e| WallpaperError::win("IMFDXGIDeviceManager::OpenDeviceHandle", e))?;
 
@@ -192,8 +194,10 @@ impl D3D11Presenter {
                 .map_err(|e| WallpaperError::win("DCompositionCreateDevice", e))?;
         let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }
             .map_err(|e| WallpaperError::win("IDCompositionDevice::CreateTargetForHwnd", e))?;
+        // SAFETY: Creates DirectComposition root visual bound to `swap_chain`.
         let dcomp_visual = unsafe { dcomp_device.CreateVisual() }
             .map_err(|e| WallpaperError::win("IDCompositionDevice::CreateVisual", e))?;
+        // SAFETY: Attaches swap chain to visual, roots visual on target HWND, and commits visual tree.
         unsafe {
             dcomp_visual
                 .SetContent(&swap_chain)
@@ -395,6 +399,7 @@ impl D3D11Presenter {
         }
         .map_err(|e| WallpaperError::win("CreateVideoProcessorEnumerator", e))?;
 
+        // SAFETY: Creates GPU ID3D11VideoProcessor from the validated enumerator.
         let vp = unsafe { self.video_device.CreateVideoProcessor(&vp_enum, 0) }
             .map_err(|e| WallpaperError::win("CreateVideoProcessor", e))?;
 
