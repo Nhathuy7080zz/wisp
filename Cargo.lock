@@ -680,6 +680,7 @@ dependencies = [
  "wisp-pause",
  "wisp-taskbar",
  "wisp-volume",
+ "wisp-wallpaper",
 ]
 
 [[package]]
@@ -724,6 +725,12 @@ dependencies = [
 [[package]]
 name = "wisp-wallpaper"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tracing",
+ "windows",
+ "wisp-core",
+]
 
 [[package]]
 name = "xxhash-rust"

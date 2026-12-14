@@ -23,6 +23,7 @@ use wisp_core::{PauseReason, PauseState, WispConfig};
 use wisp_pause::PauseMonitor;
 use wisp_taskbar::TaskbarEngine;
 use wisp_volume::VolumeEngine;
+use wisp_wallpaper::WallpaperEngine;
 
 use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayIcon};
 use crate::watcher::ConfigWatcher;
@@ -51,6 +52,7 @@ struct ControllerState {
     pause_monitor: Option<PauseMonitor>,
     taskbar_engine: Option<TaskbarEngine>,
     volume_engine: Option<VolumeEngine>,
+    wallpaper_engine: Option<WallpaperEngine>,
 }
 
 impl ControllerState {
@@ -70,6 +72,9 @@ impl ControllerState {
         self.pause_state = next;
         if let Some(volume) = &self.volume_engine {
             volume.set_paused(is_paused);
+        }
+        if let Some(wallpaper) = &mut self.wallpaper_engine {
+            wallpaper.set_paused(is_paused);
         }
         if let Some(tray) = &self.tray {
             tray.update_tooltip(&self.tooltip());
@@ -106,6 +111,9 @@ impl ControllerState {
                     }
                     if let Some(volume) = &self.volume_engine {
                         volume.update_config(new_cfg.volume.clone());
+                    }
+                    if let Some(wallpaper) = &mut self.wallpaper_engine {
+                        wallpaper.update_config(new_cfg.wallpaper.clone());
                     }
                     self.config = new_cfg;
                 }
@@ -257,6 +265,11 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
     let volume_engine =
         VolumeEngine::start(initial_config.volume.clone(), effective_pause.is_paused())
             .context("failed to start volume scroll engine")?;
+    let wallpaper_engine = WallpaperEngine::start(
+        initial_config.wallpaper.clone(),
+        effective_pause.is_paused(),
+    )
+    .context("failed to start wallpaper engine")?;
 
     let state = Box::new(RefCell::new(ControllerState {
         config_path: options.config_path.clone(),
@@ -269,6 +282,7 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         pause_monitor: Some(pause_monitor),
         taskbar_engine: Some(taskbar_engine),
         volume_engine: Some(volume_engine),
+        wallpaper_engine: Some(wallpaper_engine),
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -313,6 +327,7 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, 0);
         let boxed = Box::from_raw(state_ptr);
         let mut st = boxed.borrow_mut();
+        st.wallpaper_engine = None;
         st.volume_engine = None;
         st.taskbar_engine = None;
         st.pause_monitor = None;
@@ -352,6 +367,9 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             if let Some(volume) = &st.volume_engine {
                 volume.refresh_taskbar_rects();
+            }
+            if let Some(wallpaper) = &mut st.wallpaper_engine {
+                wallpaper.notify_shell_or_display_change();
             }
             return LRESULT(0);
         }
@@ -406,7 +424,7 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             WM_DISPLAYCHANGE => {
                 info!("WM_DISPLAYCHANGE received; display topology updated");
-                let st = cell.borrow();
+                let mut st = cell.borrow_mut();
                 if let Some(monitor) = &st.pause_monitor {
                     monitor.trigger_reconcile();
                 }
@@ -415,6 +433,9 @@ unsafe extern "system" fn controller_wnd_proc(
                 }
                 if let Some(volume) = &st.volume_engine {
                     volume.refresh_taskbar_rects();
+                }
+                if let Some(wallpaper) = &mut st.wallpaper_engine {
+                    wallpaper.notify_shell_or_display_change();
                 }
                 return LRESULT(0);
             }

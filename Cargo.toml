@@ -32,6 +32,7 @@ wisp-core = { path = "crates/wisp-core" }
 wisp-pause = { path = "crates/wisp-pause" }
 wisp-taskbar = { path = "crates/wisp-taskbar" }
 wisp-volume = { path = "crates/wisp-volume" }
+wisp-wallpaper = { path = "crates/wisp-wallpaper" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
