@@ -30,3 +30,8 @@ wisp.toml
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local design-tool context (Impeccable skill); not part of the product
+.impeccable/
+DESIGN.md
+PRODUCT.md
