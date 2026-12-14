@@ -21,6 +21,8 @@ use windows::core::PCWSTR;
 use wisp_core::win32::{OwnedHwnd, wide_null};
 use wisp_core::{PauseReason, PauseState, WispConfig};
 use wisp_pause::PauseMonitor;
+use wisp_taskbar::TaskbarEngine;
+use wisp_volume::VolumeEngine;
 
 use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayIcon};
 use crate::watcher::ConfigWatcher;
@@ -47,6 +49,8 @@ struct ControllerState {
     taskbar_created_msg: u32,
     tray: Option<TrayIcon>,
     pause_monitor: Option<PauseMonitor>,
+    taskbar_engine: Option<TaskbarEngine>,
+    volume_engine: Option<VolumeEngine>,
 }
 
 impl ControllerState {
@@ -62,7 +66,11 @@ impl ControllerState {
             return;
         }
         info!("effective pause state changed: {:?}", next);
+        let is_paused = next.is_paused();
         self.pause_state = next;
+        if let Some(volume) = &self.volume_engine {
+            volume.set_paused(is_paused);
+        }
         if let Some(tray) = &self.tray {
             tray.update_tooltip(&self.tooltip());
         }
@@ -92,6 +100,12 @@ impl ControllerState {
                     );
                     if let Some(monitor) = &self.pause_monitor {
                         monitor.update_config(new_cfg.pause.clone());
+                    }
+                    if let Some(taskbar) = &self.taskbar_engine {
+                        taskbar.update_config(new_cfg.taskbar.clone());
+                    }
+                    if let Some(volume) = &self.volume_engine {
+                        volume.update_config(new_cfg.volume.clone());
                     }
                     self.config = new_cfg;
                 }
@@ -232,19 +246,29 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
     .context("failed to start pause monitor")?;
 
     let live_pause = pause_monitor.current_state();
+    let effective_pause = if live_pause.is_paused() {
+        live_pause
+    } else {
+        initial_pause
+    };
+
+    let taskbar_engine = TaskbarEngine::start(initial_config.taskbar.clone())
+        .context("failed to start taskbar appearance engine")?;
+    let volume_engine =
+        VolumeEngine::start(initial_config.volume.clone(), effective_pause.is_paused())
+            .context("failed to start volume scroll engine")?;
+
     let state = Box::new(RefCell::new(ControllerState {
         config_path: options.config_path.clone(),
         config: initial_config,
-        pause_state: if live_pause.is_paused() {
-            live_pause
-        } else {
-            initial_pause
-        },
+        pause_state: effective_pause,
         manual_paused: initial_manual,
         pending_pause_state,
         taskbar_created_msg,
         tray: None,
         pause_monitor: Some(pause_monitor),
+        taskbar_engine: Some(taskbar_engine),
+        volume_engine: Some(volume_engine),
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -289,6 +313,8 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, 0);
         let boxed = Box::from_raw(state_ptr);
         let mut st = boxed.borrow_mut();
+        st.volume_engine = None;
+        st.taskbar_engine = None;
         st.pause_monitor = None;
         st.tray = None;
     }
@@ -313,11 +339,19 @@ unsafe extern "system" fn controller_wnd_proc(
 
         let taskbar_created_msg = cell.borrow().taskbar_created_msg;
         if taskbar_created_msg != 0 && msg == taskbar_created_msg {
-            info!("TaskbarCreated received (explorer.exe restarted); restoring tray icon");
+            info!(
+                "TaskbarCreated received (explorer.exe restarted); restoring tray & taskbar engines"
+            );
             let mut st = cell.borrow_mut();
             let tooltip = st.tooltip();
             if let Some(tray) = &mut st.tray {
                 tray.add(&tooltip);
+            }
+            if let Some(taskbar) = &st.taskbar_engine {
+                taskbar.notify_shell_refresh();
+            }
+            if let Some(volume) = &st.volume_engine {
+                volume.refresh_taskbar_rects();
             }
             return LRESULT(0);
         }
@@ -372,13 +406,23 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             WM_DISPLAYCHANGE => {
                 info!("WM_DISPLAYCHANGE received; display topology updated");
-                if let Some(monitor) = &cell.borrow().pause_monitor {
+                let st = cell.borrow();
+                if let Some(monitor) = &st.pause_monitor {
                     monitor.trigger_reconcile();
+                }
+                if let Some(taskbar) = &st.taskbar_engine {
+                    taskbar.notify_shell_refresh();
+                }
+                if let Some(volume) = &st.volume_engine {
+                    volume.refresh_taskbar_rects();
                 }
                 return LRESULT(0);
             }
             WM_POWERBROADCAST => {
                 info!(event = wparam.0, "WM_POWERBROADCAST received");
+                if let Some(taskbar) = &cell.borrow().taskbar_engine {
+                    taskbar.notify_shell_refresh();
+                }
                 return LRESULT(1);
             }
             WM_WTSSESSION_CHANGE => {

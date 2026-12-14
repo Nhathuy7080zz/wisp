@@ -678,6 +678,8 @@ dependencies = [
  "windows",
  "wisp-core",
  "wisp-pause",
+ "wisp-taskbar",
+ "wisp-volume",
 ]
 
 [[package]]
@@ -693,6 +695,12 @@ dependencies = [
 [[package]]
 name = "wisp-taskbar"
 version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tracing",
+ "windows",
+ "wisp-core",
+]
 
 [[package]]
 name = "wisp-tweaks"
@@ -705,6 +713,13 @@ version = "0.1.0"
 [[package]]
 name = "wisp-volume"
 version = "0.1.0"
+dependencies = [
+ "crossbeam-channel",
+ "thiserror",
+ "tracing",
+ "windows",
+ "wisp-core",
+]
 
 [[package]]
 name = "wisp-wallpaper"

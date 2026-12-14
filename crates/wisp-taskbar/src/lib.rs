@@ -1,2 +1,13 @@
-//! Event-driven Windows taskbar appearance engine (TranslucentTB-inspired).
-//! Implemented in Phase 3.
+//! Event-driven Windows taskbar appearance engine (TranslucentTB-inspired, 0% idle CPU).
+
+pub mod composition;
+pub mod engine;
+pub mod error;
+pub mod resolver;
+
+pub use engine::TaskbarEngine;
+pub use error::TaskbarError;
+pub use resolver::{
+    AccentPolicyKind, MonitorWindowSummary, ResolvedAccent, ShellOverlayState, TaskbarState,
+    resolve_accent, resolve_taskbar_state,
+};
