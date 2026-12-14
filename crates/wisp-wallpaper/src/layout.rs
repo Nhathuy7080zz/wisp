@@ -136,6 +136,81 @@ pub fn compute_frame_delay(
     target_offset.checked_sub(elapsed)
 }
 
+/// Monotonic PTS presentation clock that prevents uncapped spin-loops even when a video container
+/// omits or repeats timestamps, and re-anchors cleanly after pauses or long stalls.
+#[derive(Debug, Clone)]
+pub struct PresentationClock {
+    origin: Instant,
+    first_pts_100ns: Option<i64>,
+    last_effective_pts_100ns: Option<i64>,
+}
+
+impl PresentationClock {
+    #[must_use]
+    pub fn new(now: Instant) -> Self {
+        Self {
+            origin: now,
+            first_pts_100ns: None,
+            last_effective_pts_100ns: None,
+        }
+    }
+
+    /// Resets the clock (called after Pause -> Resume or EOS loop rewind).
+    pub fn reset(&mut self, now: Instant) {
+        self.origin = now;
+        self.first_pts_100ns = None;
+        self.last_effective_pts_100ns = None;
+    }
+
+    /// Returns the exact duration to wait before presenting the next frame.
+    /// Guarantees strictly monotonic pacing using `fallback_frame_duration_100ns` whenever container
+    /// timestamps stall or repeat, and re-anchors if playback fell >250 ms behind wall clock.
+    pub fn delay_for_sample(
+        &mut self,
+        sample_pts_100ns: i64,
+        fallback_frame_duration_100ns: i64,
+        now: Instant,
+    ) -> Option<Duration> {
+        let step = fallback_frame_duration_100ns.max(10_000); // >= 1 ms safety floor
+
+        let effective_pts = match self.last_effective_pts_100ns {
+            None => {
+                self.origin = now;
+                self.first_pts_100ns = Some(sample_pts_100ns);
+                self.last_effective_pts_100ns = Some(sample_pts_100ns);
+                return None; // Present the very first frame immediately
+            }
+            Some(prev) => {
+                // If container PTS failed to advance (0, duplicate, or out-of-order), synthesize monotonic PTS.
+                let next = if sample_pts_100ns > prev {
+                    sample_pts_100ns
+                } else {
+                    prev.saturating_add(step)
+                };
+                self.last_effective_pts_100ns = Some(next);
+                next
+            }
+        };
+
+        let start_pts = self.first_pts_100ns.unwrap_or(effective_pts);
+        let delta_100ns = effective_pts.saturating_sub(start_pts).max(0) as u64;
+        let target_offset = Duration::from_nanos(delta_100ns.saturating_mul(100));
+        let elapsed = now.saturating_duration_since(self.origin);
+
+        if let Some(remaining) = target_offset.checked_sub(elapsed) {
+            // Clamp pathological gaps (e.g. corrupted PTS jump) to 1 second max.
+            Some(remaining.min(Duration::from_secs(1)))
+        } else {
+            // If we fell behind by >250ms (system hiccup), re-anchor origin so we don't burst frames.
+            if elapsed.saturating_sub(target_offset) > Duration::from_millis(250) {
+                self.origin = now;
+                self.first_pts_100ns = Some(effective_pts);
+            }
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +303,45 @@ mod tests {
         // Frame already past due -> None.
         let past = origin + Duration::from_millis(50);
         assert_eq!(compute_frame_delay(333_333, 0, origin, past), None);
+    }
+
+    #[test]
+    fn presentation_clock_prevents_uncapped_spin_on_duplicate_or_zero_pts() {
+        let t0 = Instant::now();
+        let mut clock = PresentationClock::new(t0);
+        let dur_30fps = 333_333; // 33.333ms
+
+        // Frame 0 presents immediately.
+        assert_eq!(clock.delay_for_sample(0, dur_30fps, t0), None);
+
+        // Frame 1 also has broken PTS=0 -> clock synthesizes +33.333ms delay instead of spinning!
+        let d1 = clock
+            .delay_for_sample(0, dur_30fps, t0 + Duration::from_millis(2))
+            .unwrap();
+        assert!(d1 >= Duration::from_millis(31) && d1 <= Duration::from_millis(32));
+
+        // Frame 2 with valid PTS=666_666 at t0 + 35ms -> ~31.6ms delay.
+        let d2 = clock
+            .delay_for_sample(666_666, dur_30fps, t0 + Duration::from_millis(35))
+            .unwrap();
+        assert!(d2 >= Duration::from_millis(31) && d2 <= Duration::from_millis(32));
+    }
+
+    #[test]
+    fn presentation_clock_reanchors_after_long_stall() {
+        let t0 = Instant::now();
+        let mut clock = PresentationClock::new(t0);
+        let dur_30fps = 333_333;
+
+        assert_eq!(clock.delay_for_sample(0, dur_30fps, t0), None);
+        // Simulate 1-second system stall -> presents immediately AND re-anchors origin.
+        let t_stall = t0 + Duration::from_secs(1);
+        assert_eq!(clock.delay_for_sample(333_333, dur_30fps, t_stall), None);
+
+        // Next frame (+33.3ms PTS) must wait ~33ms instead of bursting!
+        let d_next = clock
+            .delay_for_sample(666_666, dur_30fps, t_stall + Duration::from_millis(1))
+            .unwrap();
+        assert!(d_next >= Duration::from_millis(31) && d_next <= Duration::from_millis(33));
     }
 }

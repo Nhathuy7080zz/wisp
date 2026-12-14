@@ -48,6 +48,13 @@ impl Drop for ComGuard {
 /// RAII wrapper for a Win32 kernel `HANDLE`.
 pub struct OwnedHandle(HANDLE);
 
+// SAFETY: Win32 kernel handles (events, timers, mutexes, process/file handles) are
+// process-wide opaque table indices safe to send and share across threads; CloseHandle
+// runs exactly once on Drop.
+unsafe impl Send for OwnedHandle {}
+// SAFETY: Shared references only pass the opaque kernel handle value to thread-safe Win32 APIs.
+unsafe impl Sync for OwnedHandle {}
+
 impl OwnedHandle {
     /// Takes ownership of a valid, non-null Win32 `HANDLE`.
     #[must_use]
