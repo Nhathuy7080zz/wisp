@@ -1,0 +1,125 @@
+mod controller;
+mod logging;
+mod single_instance;
+mod tray;
+mod watcher;
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use tracing::info;
+use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+use wisp_core::WispConfig;
+use wisp_core::win32::ComGuard;
+
+use crate::controller::{DaemonOptions, run_daemon};
+use crate::single_instance::SingleInstanceGuard;
+
+#[derive(Debug)]
+struct CliArgs {
+    config_path: PathBuf,
+    check_config: bool,
+    smoke_test: bool,
+    restore: bool,
+}
+
+fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut check_config = false;
+    let mut smoke_test = false;
+    let mut restore = false;
+
+    let mut iter = args.into_iter().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--config" => {
+                let value = iter.next().context("--config requires a file path")?;
+                config_path = Some(PathBuf::from(value));
+            }
+            "--check-config" => check_config = true,
+            "--smoke-test" => smoke_test = true,
+            "--restore" => restore = true,
+            "--help" | "-h" => {
+                println!(
+                    "wisp {} — Ultra-lightweight Windows desktop customization daemon\n\n\
+                     USAGE:\n    wisp [OPTIONS]\n\n\
+                     OPTIONS:\n    --config <PATH>   Path to wisp.toml\n    --check-config    Validate wisp.toml and exit\n    --smoke-test      Initialize tray/lifecycle and exit cleanly\n    --restore         Restore any persisted shell tweaks and exit\n    -h, --help        Show this help message",
+                    env!("CARGO_PKG_VERSION")
+                );
+                std::process::exit(0);
+            }
+            other => bail!("unknown argument: {other}"),
+        }
+    }
+
+    Ok(CliArgs {
+        config_path: config_path.unwrap_or_else(WispConfig::default_config_path),
+        check_config,
+        smoke_test,
+        restore,
+    })
+}
+
+fn main() -> Result<()> {
+    let cli = parse_args(std::env::args())?;
+
+    if cli.restore {
+        println!("No persisted tweak state to restore yet (implemented in Phase 5).");
+        return Ok(());
+    }
+
+    let config = WispConfig::load_or_default(&cli.config_path)
+        .with_context(|| format!("failed to load config '{}'", cli.config_path.display()))?;
+
+    if cli.check_config {
+        println!("Configuration valid: {}", cli.config_path.display());
+        return Ok(());
+    }
+
+    logging::init_logging(&config.general.log_level);
+    info!(
+        version = env!("CARGO_PKG_VERSION"),
+        config = %cli.config_path.display(),
+        "starting wisp daemon"
+    );
+
+    let mutex_override = if cli.smoke_test {
+        Some(format!("Local\\WispSmokeTest_{}", std::process::id()))
+    } else {
+        None
+    };
+    let _instance = SingleInstanceGuard::acquire(mutex_override.as_deref())?;
+    let _com = ComGuard::init(COINIT_APARTMENTTHREADED).context("CoInitializeEx failed")?;
+
+    run_daemon(
+        &DaemonOptions {
+            config_path: cli.config_path,
+            smoke_test: cli.smoke_test,
+        },
+        config,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_cli_flags_correctly() {
+        let cli = parse_args([
+            "wisp".to_string(),
+            "--config".to_string(),
+            "custom.toml".to_string(),
+            "--check-config".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(cli.config_path, PathBuf::from("custom.toml"));
+        assert!(cli.check_config);
+        assert!(!cli.smoke_test);
+    }
+
+    #[test]
+    fn rejects_unknown_cli_flag() {
+        assert!(parse_args(["wisp".to_string(), "--bogus".to_string()]).is_err());
+    }
+}

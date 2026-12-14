@@ -1,0 +1,88 @@
+# wisp configuration file
+# Copy to `wisp.toml` beside `wisp.exe` or `%APPDATA%\wisp\wisp.toml`.
+# Hot-reloaded automatically when saved.
+
+[general]
+log_level = "info" # trace | debug | info | warn | error
+start_paused = false
+
+[pause]
+enabled = true
+pause_on_fullscreen = true
+pause_on_borderless = true
+pause_on_lock_screen = true
+pause_on_display_off = true
+pause_on_battery_saver = false
+borderless_tolerance_px = 2
+always_pause_processes = [
+    # "Valorant-Win64-Shipping.exe",
+    # "cs2.exe",
+]
+ignore_processes = [
+    "explorer.exe",
+    "SearchHost.exe",
+    "StartMenuExperienceHost.exe",
+    "ShellExperienceHost.exe",
+]
+
+[taskbar]
+enabled = true
+# Supported styles: normal | opaque | clear | blur | acrylic
+# Color format: "#RRGGBB" or "#AARRGGBB" (alpha first, hex)
+hide_border = true
+
+[taskbar.desktop]
+style = "clear"
+color = "#00000000"
+
+[taskbar.normal_window]
+style = "acrylic"
+color = "#66121218"
+
+[taskbar.maximized_window]
+style = "opaque"
+color = "#FF181820"
+
+[taskbar.start_opened]
+style = "acrylic"
+color = "#AA181820"
+
+[taskbar.search_opened]
+style = "acrylic"
+color = "#AA181820"
+
+[taskbar.task_view_opened]
+style = "blur"
+color = "#88101018"
+
+[taskbar.battery_saver]
+style = "opaque"
+color = "#FF101014"
+
+[volume]
+enabled = true
+step_percent = 2.0
+unmute_on_scroll_up = true
+unhook_when_paused = true
+
+[wallpaper]
+enabled = false
+# Default video file path for all monitors (video-only hardware decode, NO audio)
+video_path = ""
+# Scale mode: fill | fit | stretch
+scale = "fill"
+# Optional per-monitor overrides:
+# [[wallpaper.monitors]]
+# monitor_index = 0
+# video_path = "C:\\Wallpapers\\loop_4k.mp4"
+# scale = "fill"
+
+[tweaks]
+# Strictly opt-in safe shell tweaks (disabled by default; restored cleanly on exit)
+enabled = false
+smart_autohide = false
+hide_taskbar = false
+# Optional: "left" | "center" (omit to leave Windows setting untouched)
+# taskbar_alignment = "center"
+# Optional: true | false (omit to leave Windows setting untouched)
+# show_seconds_in_clock = false

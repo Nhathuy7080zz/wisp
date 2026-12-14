@@ -1,0 +1,337 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use tracing::{error, info, warn};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
+    GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
+    WNDCLASSW, WS_OVERLAPPED,
+};
+use windows::core::PCWSTR;
+use wisp_core::win32::{OwnedHwnd, wide_null};
+use wisp_core::{PauseReason, PauseState, WispConfig};
+
+use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayIcon};
+use crate::watcher::ConfigWatcher;
+
+const WINDOW_CLASS: &str = "WispDaemonControllerWindow";
+pub const WM_APP_TRAY: u32 = WM_APP + 1;
+pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 2;
+pub const WM_APP_QUIT: u32 = WM_APP + 3;
+
+/// Runtime options passed from CLI.
+#[derive(Debug, Clone)]
+pub struct DaemonOptions {
+    pub config_path: PathBuf,
+    pub smoke_test: bool,
+}
+
+struct ControllerState {
+    config_path: PathBuf,
+    config: WispConfig,
+    pause_state: PauseState,
+    taskbar_created_msg: u32,
+    tray: Option<TrayIcon>,
+}
+
+impl ControllerState {
+    fn tooltip(&self) -> String {
+        match &self.pause_state {
+            PauseState::Running => "wisp — Running".to_string(),
+            PauseState::Paused(reason) => format!("wisp — Paused ({reason})"),
+        }
+    }
+
+    fn toggle_manual_pause(&mut self) {
+        self.pause_state = if self.pause_state.is_paused() {
+            PauseState::Running
+        } else {
+            PauseState::Paused(PauseReason::Manual)
+        };
+        info!("pause state changed: {:?}", self.pause_state);
+        if let Some(tray) = &self.tray {
+            tray.update_tooltip(&self.tooltip());
+        }
+    }
+
+    fn reload_config(&mut self) {
+        match WispConfig::load_or_default(&self.config_path) {
+            Ok(new_cfg) => {
+                if new_cfg != self.config {
+                    info!(
+                        "reloaded configuration from '{}'",
+                        self.config_path.display()
+                    );
+                    self.config = new_cfg;
+                }
+            }
+            Err(err) => {
+                error!(
+                    "failed to reload config '{}'; keeping previous valid config: {err}",
+                    self.config_path.display()
+                );
+            }
+        }
+    }
+
+    fn spawn_settings_ui(&self) {
+        let ui_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("wisp-ui.exe")))
+            .unwrap_or_else(|| PathBuf::from("wisp-ui.exe"));
+
+        if !ui_exe.exists() {
+            warn!(
+                "settings UI binary '{}' not found; opening config file directly",
+                ui_exe.display()
+            );
+            return;
+        }
+
+        match Command::new(&ui_exe)
+            .arg("--config")
+            .arg(&self.config_path)
+            .spawn()
+        {
+            Ok(child) => info!("launched settings UI (pid={})", child.id()),
+            Err(err) => error!("failed to launch '{}': {err}", ui_exe.display()),
+        }
+    }
+}
+
+/// RAII guard for `WTSRegisterSessionNotification`.
+struct WtsSessionGuard {
+    hwnd: HWND,
+    registered: bool,
+}
+
+impl WtsSessionGuard {
+    fn register(hwnd: HWND) -> Self {
+        // SAFETY: `hwnd` is a valid top-level window owned by this thread.
+        let ok = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+        if !ok {
+            warn!("WTSRegisterSessionNotification failed; lock-screen events may be unavailable");
+        }
+        Self {
+            hwnd,
+            registered: ok,
+        }
+    }
+}
+
+impl Drop for WtsSessionGuard {
+    fn drop(&mut self) {
+        if self.registered {
+            // SAFETY: Matches successful WTSRegisterSessionNotification on `self.hwnd`.
+            let _ = unsafe { WTSUnRegisterSessionNotification(self.hwnd) };
+        }
+    }
+}
+
+pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result<()> {
+    let class_name = wide_null(WINDOW_CLASS);
+    let taskbar_msg_name = wide_null("TaskbarCreated");
+
+    // SAFETY: GetModuleHandleW(None) retrieves the current executable's HMODULE.
+    let hinstance = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW failed")?;
+
+    let wnd_class = WNDCLASSW {
+        lpfnWndProc: Some(controller_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+
+    // SAFETY: RegisterClassW registers our window class with a valid static WndProc.
+    let atom = unsafe { RegisterClassW(&raw const wnd_class) };
+    if atom == 0 {
+        warn!("RegisterClassW returned 0 (class may already be registered)");
+    }
+
+    // SAFETY: RegisterWindowMessageW registers the shell broadcast message "TaskbarCreated".
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(taskbar_msg_name.as_ptr())) };
+    info!(
+        taskbar_created_msg,
+        "registered TaskbarCreated shell message"
+    );
+
+    // Create a hidden top-level overlapped window (NOT HWND_MESSAGE) so we receive
+    // broadcast messages: TaskbarCreated, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE.
+    // SAFETY: Valid class name, HINSTANCE, and standard Win32 overlapped styles.
+    let raw_hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(class_name.as_ptr()),
+            WS_OVERLAPPED,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance.into()),
+            None,
+        )
+    }
+    .context("CreateWindowExW failed for daemon controller")?;
+
+    let hwnd = OwnedHwnd::new(raw_hwnd).context("CreateWindowExW returned null HWND")?;
+    let _wts_guard = WtsSessionGuard::register(hwnd.raw());
+
+    let initial_pause = if initial_config.general.start_paused {
+        PauseState::Paused(PauseReason::Manual)
+    } else {
+        PauseState::Running
+    };
+
+    let state = Box::new(RefCell::new(ControllerState {
+        config_path: options.config_path.clone(),
+        config: initial_config,
+        pause_state: initial_pause,
+        taskbar_created_msg,
+        tray: None,
+    }));
+
+    let state_ptr = Box::into_raw(state);
+    // SAFETY: `state_ptr` remains valid until after the message loop exits and `hwnd` is destroyed.
+    unsafe { SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, state_ptr as isize) };
+
+    // Add system tray icon.
+    {
+        // SAFETY: `state_ptr` is uniquely owned by this thread while installing the tray icon.
+        let mut st = unsafe { &*state_ptr }.borrow_mut();
+        let tooltip = st.tooltip();
+        let tray = TrayIcon::new(hwnd.raw(), WM_APP_TRAY, &tooltip)?;
+        st.tray = Some(tray);
+    }
+
+    let _watcher = ConfigWatcher::start(&options.config_path, hwnd.raw(), WM_APP_RELOAD_CONFIG)?;
+
+    if options.smoke_test {
+        info!("smoke-test mode: posting immediate graceful quit");
+        // SAFETY: PostMessageW posts WM_APP_QUIT to our own controller window.
+        let _ = unsafe { PostMessageW(Some(hwnd.raw()), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+
+    // Event-driven Win32 message loop: 0% CPU while idle.
+    let mut msg = MSG::default();
+    loop {
+        // SAFETY: GetMessageW blocks until a message arrives; returns 0 on WM_QUIT or -1 on error.
+        let ret = unsafe { GetMessageW(&raw mut msg, None, 0, 0) };
+        if ret.0 <= 0 {
+            break;
+        }
+        // SAFETY: Standard Win32 message dispatch for `msg`.
+        unsafe {
+            let _ = TranslateMessage(&raw const msg);
+            DispatchMessageW(&raw const msg);
+        }
+    }
+
+    // Drop TrayIcon and detach user-data pointer BEFORE dropping `OwnedHwnd` and reclaiming `state_ptr`.
+    // SAFETY: Message loop has exited, so WndProc will not dereference `state_ptr` once cleared.
+    unsafe {
+        SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, 0);
+        let boxed = Box::from_raw(state_ptr);
+        boxed.borrow_mut().tray = None;
+    }
+    drop(hwnd);
+
+    info!("wisp daemon shut down cleanly");
+    Ok(())
+}
+
+unsafe extern "system" fn controller_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: GWLP_USERDATA stores either 0 or a valid `*const RefCell<ControllerState>` on this thread.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<ControllerState>;
+
+    if !ptr.is_null() {
+        // SAFETY: `ptr` is valid for the lifetime of the controller message loop on this thread.
+        let cell = unsafe { &*ptr };
+
+        let taskbar_created_msg = cell.borrow().taskbar_created_msg;
+        if taskbar_created_msg != 0 && msg == taskbar_created_msg {
+            info!("TaskbarCreated received (explorer.exe restarted); restoring tray icon");
+            let mut st = cell.borrow_mut();
+            let tooltip = st.tooltip();
+            if let Some(tray) = &mut st.tray {
+                tray.add(&tooltip);
+            }
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_APP_TRAY => {
+                let event = (lparam.0 & 0xFFFF) as u32;
+                if event == WM_RBUTTONUP {
+                    let pause_state = cell.borrow().pause_state.clone();
+                    if let Some(tray) = &cell.borrow().tray {
+                        let _ = tray.show_context_menu(&pause_state);
+                    }
+                } else if event == WM_LBUTTONDBLCLK {
+                    cell.borrow_mut().toggle_manual_pause();
+                }
+                return LRESULT(0);
+            }
+            WM_APP_RELOAD_CONFIG => {
+                cell.borrow_mut().reload_config();
+                return LRESULT(0);
+            }
+            WM_APP_QUIT => {
+                // SAFETY: PostQuitMessage terminates GetMessageW cleanly.
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            WM_COMMAND => {
+                let cmd_id = wparam.0 & 0xFFFF;
+                match cmd_id {
+                    CMD_TOGGLE_PAUSE => cell.borrow_mut().toggle_manual_pause(),
+                    CMD_RELOAD_CONFIG => cell.borrow_mut().reload_config(),
+                    CMD_OPEN_SETTINGS => cell.borrow().spawn_settings_ui(),
+                    CMD_EXIT => {
+                        // SAFETY: Terminates the daemon message loop cleanly.
+                        unsafe { PostQuitMessage(0) };
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_DISPLAYCHANGE => {
+                info!("WM_DISPLAYCHANGE received; display topology updated");
+                return LRESULT(0);
+            }
+            WM_POWERBROADCAST => {
+                info!(event = wparam.0, "WM_POWERBROADCAST received");
+                return LRESULT(1);
+            }
+            WM_WTSSESSION_CHANGE => {
+                info!(event = wparam.0, "WM_WTSSESSION_CHANGE received");
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                // SAFETY: Terminates the daemon message loop on window destruction.
+                unsafe { PostQuitMessage(0) };
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
+
+    // SAFETY: Standard fallback window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}

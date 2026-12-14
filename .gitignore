@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+
+# Logs & runtime state
+*.log
+logs/
+restore.json
+
+# Heavy media / test video files (never commit large binaries)
+*.mp4
+*.mkv
+*.webm
+*.mov
+*.avi
+*.wmv
+
+# Local user config overrides
+wisp.toml
+.env
+.env.*
+
+# IDE / OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+Thumbs.db
+Desktop.ini
+.DS_Store
