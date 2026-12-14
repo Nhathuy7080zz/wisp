@@ -235,10 +235,37 @@ impl Drop for TapHost {
 fn resolve_tap_dll_path() -> Option<PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let candidate = exe_dir.join("wisp_tap.dll");
-    if candidate.exists() {
-        return Some(candidate);
+    if !candidate.exists() {
+        return None;
     }
-    None
+    Some(stage_versioned_copy(&candidate).unwrap_or(candidate))
+}
+
+/// `explorer.exe` keeps an injected DLL loaded for its whole lifetime and the loader reuses a
+/// module that is already loaded from the same path, so an upgraded `wisp_tap.dll` at the old
+/// path would silently keep running the old code until explorer restarts. Injecting a copy whose
+/// name carries a hash of its contents makes every new build load as a new module.
+fn stage_versioned_copy(source: &std::path::Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(source).ok()?;
+    // FNV-1a 64: stable across runs, enough to tell builds apart.
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let dir = wisp_core::config::WispConfig::state_dir().join("tap");
+    let target = dir.join(format!("wisp_tap-{hash:016x}.dll"));
+    if !target.exists() {
+        std::fs::create_dir_all(&dir).ok()?;
+        // Older copies still loaded in explorer fail to delete; they go on a later run.
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        let partial = target.with_extension("tmp");
+        std::fs::write(&partial, &bytes).ok()?;
+        std::fs::rename(&partial, &target).ok()?;
+    }
+    Some(target)
 }
 
 fn invoke_xaml_diagnostics(

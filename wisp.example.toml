@@ -5,11 +5,14 @@
 [general]
 log_level = "info" # trace | debug | info | warn | error
 start_paused = false
+language = "vi" # vi | en
+start_with_windows = false
 
 [pause]
 enabled = true
 pause_on_fullscreen = true
 pause_on_borderless = true
+pause_on_maximized = false
 pause_on_lock_screen = true
 pause_on_display_off = true
 pause_on_battery_saver = false
@@ -59,6 +62,15 @@ color = "#88101018"
 style = "opaque"
 color = "#FF101014"
 
+# RoundedTB-style shape (window region on the taskbar; nothing is injected for this).
+[taskbar.shape]
+enabled = false
+corner_radius = 8          # logical px, 0..=32
+dynamic = false            # dock mode: shrink to Start + app buttons
+show_tray = true           # dock mode: keep tray & clock as a separate island
+fill_on_maximize = true    # full-width bar while a window is maximized
+margin = { left = 3, top = 3, right = 3, bottom = 3 }  # logical px, click-through
+
 [volume]
 enabled = true
 step_percent = 2.0
@@ -69,8 +81,12 @@ unhook_when_paused = true
 enabled = false
 # Default video file path for all monitors (video-only hardware decode, NO audio)
 video_path = ""
-# Scale mode: fill | fit | stretch
+# Scale mode: fill | fit | center | stretch
 scale = "fill"
+# Optional FPS cap (0 = native video framerate)
+max_fps = 0
+library_folders = []
+library_files = []
 # Optional per-monitor overrides:
 # [[wallpaper.monitors]]
 # monitor_index = 0

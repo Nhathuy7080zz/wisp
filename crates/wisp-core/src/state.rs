@@ -8,6 +8,7 @@ pub enum PauseReason {
     DisplayOff,
     FullscreenExclusive,
     BorderlessFullscreen { process_name: String },
+    MaximizedWindow { process_name: String },
     ProcessRule { process_name: String },
     BatterySaver,
 }
@@ -21,6 +22,9 @@ impl fmt::Display for PauseReason {
             Self::FullscreenExclusive => write!(f, "fullscreen exclusive app/game"),
             Self::BorderlessFullscreen { process_name } => {
                 write!(f, "borderless fullscreen ({process_name})")
+            }
+            Self::MaximizedWindow { process_name } => {
+                write!(f, "maximized window ({process_name})")
             }
             Self::ProcessRule { process_name } => write!(f, "process rule ({process_name})"),
             Self::BatterySaver => write!(f, "battery saver enabled"),

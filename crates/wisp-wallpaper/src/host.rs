@@ -7,10 +7,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE,
-    GetSystemMetrics, GetWindowLongW, RegisterClassW, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos, SystemParametersInfoW, WNDCLASSW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT, WS_VISIBLE,
+    GetSystemMetrics, GetWindowLongW, HTTRANSPARENT, MA_NOACTIVATE, RegisterClassW,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SPIF_SENDCHANGE, SWP_NOACTIVATE, SendMessageTimeoutW, SetWindowPos, SystemParametersInfoW,
+    WM_MOUSEACTIVATE, WM_NCHITTEST, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
 use wisp_core::win32::{OwnedHwnd, wide_null};
@@ -203,8 +204,9 @@ impl WallpaperHostWindow {
         // SAFETY: Registers host window class (idempotent if already registered).
         let _ = unsafe { RegisterClassW(&raw const wnd_class) };
 
-        let ex_style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-        let style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS;
+        let ex_style =
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW;
+        let style = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED;
 
         // SAFETY: Creates a child window directly inside `Progman` or `WorkerW` with DComp-compatible ex-style.
         let raw_hwnd = unsafe {
@@ -261,7 +263,8 @@ impl WallpaperHostWindow {
     pub fn assert_z_order(&self) {
         if let DesktopAttachmentMode::Win11RaisedDesktop { shell_def_view, .. } = self.mode {
             let defview = HWND(shell_def_view as *mut core::ffi::c_void);
-            // SAFETY: Places `self.hwnd` immediately after `shell_def_view` in Z-order without activating.
+            // SAFETY: Places `self.hwnd` immediately after `shell_def_view` in Z-order without activating
+            // or emitting SWP_SHOWWINDOW (which can interfere with Auto-Hide taskbar edge detection).
             let _ = unsafe {
                 SetWindowPos(
                     self.hwnd.raw(),
@@ -270,7 +273,7 @@ impl WallpaperHostWindow {
                     self.relative_rect.top,
                     self.relative_rect.width().max(1),
                     self.relative_rect.height().max(1),
-                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE,
                 )
             };
         }
@@ -283,8 +286,12 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Standard Win32 default window procedure.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    match msg {
+        WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        // SAFETY: Standard Win32 default window procedure.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 /// Enumerates all active display monitors and returns `(monitors, (virtual_left, virtual_top))`.

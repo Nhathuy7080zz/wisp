@@ -2,8 +2,10 @@
 
 mod controller;
 mod diagnostics;
+mod ipc_server;
 mod logging;
 mod single_instance;
+mod startup;
 mod tray;
 mod watcher;
 
@@ -12,8 +14,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use tracing::info;
 use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 use wisp_core::WispConfig;
-use wisp_core::win32::ComGuard;
+use wisp_core::win32::{ComGuard, OwnedHandle};
 
 use crate::controller::{DaemonOptions, run_daemon};
 use crate::single_instance::SingleInstanceGuard;
@@ -25,6 +28,7 @@ struct CliArgs {
     smoke_test: bool,
     soak_test: bool,
     restore: bool,
+    wait_pid: Option<u32>,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
@@ -33,6 +37,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
     let mut smoke_test = false;
     let mut soak_test = false;
     let mut restore = false;
+    let mut wait_pid: Option<u32> = None;
 
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -40,6 +45,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
             "--config" => {
                 let value = iter.next().context("--config requires a file path")?;
                 config_path = Some(PathBuf::from(value));
+            }
+            "--wait-pid" => {
+                let value = iter.next().context("--wait-pid requires a numeric PID")?;
+                let pid = value
+                    .parse::<u32>()
+                    .with_context(|| format!("invalid --wait-pid '{value}'"))?;
+                wait_pid = Some(pid);
             }
             "--check-config" => check_config = true,
             "--smoke-test" => smoke_test = true,
@@ -49,7 +61,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
                 println!(
                     "wisp {} — Ultra-lightweight Windows desktop customization daemon\n\n\
                      USAGE:\n    wisp [OPTIONS]\n\n\
-                     OPTIONS:\n    --config <PATH>   Path to wisp.toml\n    --check-config    Validate wisp.toml and exit\n    --smoke-test      Initialize all engines and exit cleanly\n    --soak-test       Run 25 pause/resume cycles and verify zero handle leaks\n    --restore         Restore any persisted shell tweaks and exit\n    -h, --help        Show this help message",
+                     OPTIONS:\n    --config <PATH>   Path to wisp.toml\n    --wait-pid <PID>  Wait for previous daemon PID to exit before starting\n    --check-config    Validate wisp.toml and exit\n    --smoke-test      Initialize all engines and exit cleanly\n    --soak-test       Run 25 pause/resume cycles and verify zero handle leaks\n    --restore         Restore any persisted shell tweaks and exit\n    -h, --help        Show this help message",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -64,7 +76,20 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
         smoke_test,
         soak_test,
         restore,
+        wait_pid,
     })
+}
+
+fn wait_for_previous_pid(pid: u32) {
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    // SAFETY: Opens target PID with SYNCHRONIZE only and waits up to 5s for graceful exit.
+    if let Ok(raw) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }
+        && let Some(handle) = OwnedHandle::new(raw)
+    {
+        let _ = unsafe { WaitForSingleObject(handle.raw(), 5000) };
+    }
 }
 
 fn main() -> Result<()> {
@@ -106,6 +131,10 @@ fn main() -> Result<()> {
         config = %cli.config_path.display(),
         "starting wisp daemon"
     );
+
+    if let Some(prev_pid) = cli.wait_pid {
+        wait_for_previous_pid(prev_pid);
+    }
 
     let mutex_override = if cli.smoke_test || cli.soak_test {
         Some(format!("Local\\WispTest_{}", std::process::id()))

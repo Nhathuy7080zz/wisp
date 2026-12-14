@@ -23,6 +23,8 @@ pub struct ForegroundWindowSnapshot {
     pub is_visible: bool,
     pub is_minimized: bool,
     pub is_cloaked: bool,
+    pub is_maximized: bool,
+    pub has_window_chrome: bool,
 }
 
 /// Complete, pure input state for pause evaluation.
@@ -124,6 +126,17 @@ pub fn evaluate_pause(config: &PauseConfig, env: &EnvironmentSnapshot) -> PauseS
             });
         }
 
+        // Standard maximized desktop windows (e.g. browsers, IDEs, Explorer) fill the full
+        // monitor when Windows Auto-Hide Taskbar is enabled; never misclassify them as borderless games.
+        if fg.is_maximized && fg.has_window_chrome {
+            if config.pause_on_maximized {
+                return PauseState::Paused(PauseReason::MaximizedWindow {
+                    process_name: fg.process_name.clone(),
+                });
+            }
+            return PauseState::Running;
+        }
+
         if config.pause_on_borderless
             && fg
                 .window_rect
@@ -188,6 +201,8 @@ mod tests {
             is_visible: true,
             is_minimized: false,
             is_cloaked: false,
+            is_maximized: false,
+            has_window_chrome: false,
         }
     }
 
@@ -369,5 +384,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(evaluate_pause(&cfg, &env), PauseState::Running);
+    }
+
+    #[test]
+    fn maximized_desktop_app_under_autohide_respects_pause_on_maximized_setting() {
+        let mut cfg = PauseConfig::default();
+        let mut fg = make_fg("Chrome_WidgetWin_1", "msedge.exe", default_monitor());
+        fg.is_maximized = true;
+        fg.has_window_chrome = true;
+        let env = EnvironmentSnapshot {
+            foreground: Some(fg),
+            ..Default::default()
+        };
+
+        // Default `pause_on_maximized = false` must NOT false-trigger BorderlessFullscreen.
+        assert_eq!(evaluate_pause(&cfg, &env), PauseState::Running);
+
+        cfg.pause_on_maximized = true;
+        assert_eq!(
+            evaluate_pause(&cfg, &env),
+            PauseState::Paused(PauseReason::MaximizedWindow {
+                process_name: "msedge.exe".to_string()
+            })
+        );
     }
 }

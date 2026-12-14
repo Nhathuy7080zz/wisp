@@ -5,28 +5,34 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
+use windows::Win32::System::Com::COINIT_MULTITHREADED;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
     EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EnumWindows, FindWindowExW, FindWindowW,
-    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, PostMessageW,
-    PostQuitMessage, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, KillTimer, MSG, OBJID_WINDOW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetTimer, TranslateMessage, WINDOW_EX_STYLE,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
-use wisp_core::TaskbarConfig;
-use wisp_core::win32::{OwnedHandle, OwnedHwnd, WinEventHookGuard, wide_null};
+use wisp_core::win32::{ComGuard, OwnedHandle, OwnedHwnd, WinEventHookGuard, wide_null};
+use wisp_core::{Rect, TaskbarConfig, is_taskbar_revealed};
 
 use crate::composition::{apply_accent, restore_taskbar};
 use crate::error::TaskbarError;
@@ -34,24 +40,39 @@ use crate::resolver::{
     AccentPolicyKind, MonitorWindowSummary, ResolvedAccent, ShellOverlayState, resolve_accent,
     resolve_taskbar_state,
 };
+use crate::shape::{DynamicLayout, RoundRect, TaskbarProbe, apply_region, compute_shape};
 use crate::tap_host::TapHost;
 
 const ENGINE_WINDOW_CLASS: &str = "WispTaskbarEngineWindow";
 const WM_APP_UPDATE_CONFIG: u32 = WM_APP + 20;
 const WM_APP_SHELL_REFRESH: u32 = WM_APP + 21;
 const WM_APP_STOP: u32 = WM_APP + 22;
+/// Dynamic-mode re-measure timer: restarted by every event, so UI Automation runs once a burst
+/// of window/taskbar events has settled instead of on each event.
+const SHAPE_MEASURE_TIMER: usize = 1;
+const SHAPE_MEASURE_DELAY_MS: u32 = 250;
+
+type MonitorSummaries = HashMap<usize, MonitorWindowSummary>;
 
 struct TaskbarInstance {
     hwnd: HWND,
     monitor: HMONITOR,
     last_applied: Option<ResolvedAccent>,
+    /// Measured button/tray extents for dynamic mode (`None` until first measured).
+    layout: Option<DynamicLayout>,
+    /// Region currently set on the taskbar; empty means we left its shape untouched.
+    applied_shape: Vec<RoundRect>,
 }
 
 struct EngineContext {
+    engine_hwnd: HWND,
+    probe: Option<TaskbarProbe>,
     config: TaskbarConfig,
     pending_config: Arc<Mutex<Option<TaskbarConfig>>>,
     taskbars: Vec<TaskbarInstance>,
     tap_host: Option<TapHost>,
+    tap_suppressed: bool,
+    tap_hide_border: bool,
 }
 
 impl EngineContext {
@@ -59,50 +80,149 @@ impl EngineContext {
         let discovered = enumerate_taskbars();
         let mut next = Vec::with_capacity(discovered.len());
         for (hwnd, monitor) in discovered {
-            let previous = self
-                .taskbars
-                .iter()
-                .find(|t| t.hwnd == hwnd)
-                .and_then(|t| t.last_applied);
+            let previous = self.taskbars.iter_mut().find(|t| t.hwnd == hwnd);
             next.push(TaskbarInstance {
                 hwnd,
                 monitor,
-                last_applied: previous,
+                last_applied: previous.as_ref().and_then(|t| t.last_applied),
+                layout: previous.as_ref().and_then(|t| t.layout),
+                applied_shape: previous
+                    .map_or_else(Vec::new, |t| std::mem::take(&mut t.applied_shape)),
             });
         }
         self.taskbars = next;
     }
 
     fn restore_all(&mut self) {
-        if let Some(tap) = &mut self.tap_host {
+        if (self.tap_suppressed || self.tap_hide_border)
+            && let Some(tap) = &mut self.tap_host
+        {
             tap.set_xaml_suppression(false, false);
         }
+        self.tap_suppressed = false;
+        self.tap_hide_border = false;
+
+        // Only restore taskbars that we actually styled; avoids triggering WM_THEMECHANGED
+        // feedback loops when `taskbar.enabled = false`.
         for tb in &mut self.taskbars {
-            restore_taskbar(tb.hwnd);
-            tb.last_applied = None;
+            if tb.last_applied.take().is_some() {
+                restore_taskbar(tb.hwnd);
+            }
+            if !tb.applied_shape.is_empty() && apply_region(tb.hwnd, &[]) {
+                tb.applied_shape.clear();
+            }
         }
     }
 
-    fn reconcile(&mut self, force: bool) {
-        if self.taskbars.is_empty() || force {
-            self.refresh_taskbars();
+    /// Brings every taskbar's window region in line with `[taskbar.shape]`; dynamic mode also
+    /// schedules a fresh UI Automation measurement once the current burst of events settles.
+    fn sync_shapes(&mut self, autohide: bool, summaries: &MonitorSummaries) {
+        let cfg = self.config.shape;
+        for tb in &mut self.taskbars {
+            let geometry = query_taskbar_and_monitor_rects(tb.hwnd, tb.monitor);
+            let maximized = summaries
+                .get(&(tb.monitor.0 as usize))
+                .is_some_and(|s| s.has_maximized_window);
+            // A collapsed auto-hide bar shows only its top rows; a margin there would cut the
+            // peek strip the shell uses to reveal it, so collapsed bars keep their full shape.
+            let collapsed = autohide
+                && !geometry
+                    .is_some_and(|(tb_rect, mon_rect)| is_taskbar_revealed(tb_rect, mon_rect));
+            let desired = match geometry {
+                Some((tb_rect, _))
+                    if cfg.enabled && !collapsed && !(cfg.fill_on_maximize && maximized) =>
+                {
+                    // SAFETY: Read-only DPI query for a window handle we track.
+                    let dpi = unsafe { GetDpiForWindow(tb.hwnd) };
+                    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+                    compute_shape(tb_rect.width(), tb_rect.height(), scale, &cfg, tb.layout)
+                }
+                _ => Vec::new(),
+            };
+            if desired != tb.applied_shape && apply_region(tb.hwnd, &desired) {
+                debug!(hwnd = ?tb.hwnd.0, shape = ?desired, "applied taskbar shape");
+                tb.applied_shape = desired;
+            }
         }
+        if cfg.enabled && cfg.dynamic {
+            // SAFETY: Timer on our own message window; re-arming just restarts the delay.
+            unsafe {
+                SetTimer(
+                    Some(self.engine_hwnd),
+                    SHAPE_MEASURE_TIMER,
+                    SHAPE_MEASURE_DELAY_MS,
+                    None,
+                )
+            };
+        }
+    }
+
+    /// Re-measures dynamic-mode layouts; returns whether any changed.
+    fn measure_layouts(&mut self) -> bool {
+        if self.probe.is_none() {
+            self.probe = TaskbarProbe::new();
+            if self.probe.is_none() {
+                warn!("UI Automation unavailable; dynamic taskbar shape keeps the full width");
+            }
+        }
+        let Some(probe) = &self.probe else {
+            return false;
+        };
+        let mut changed = false;
+        for tb in &mut self.taskbars {
+            let mut window = RECT::default();
+            // SAFETY: `window` is a valid out-pointer for GetWindowRect.
+            if unsafe { GetWindowRect(tb.hwnd, &raw mut window) }.is_err() {
+                continue;
+            }
+            let layout = probe.measure(tb.hwnd, window);
+            if layout.is_some() && layout != tb.layout {
+                debug!(hwnd = ?tb.hwnd.0, ?layout, "taskbar layout changed for dynamic shape");
+                tb.layout = layout;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn is_tracked_taskbar(&self, hwnd: HWND) -> bool {
+        self.taskbars.iter().any(|tb| tb.hwnd == hwnd)
+    }
+
+    fn reconcile(&mut self, force: bool) {
         if !self.config.enabled {
             self.restore_all();
             return;
+        }
+        if self.taskbars.is_empty() || force {
+            self.refresh_taskbars();
         }
 
         if let (Some(tap), Some(primary)) = (&mut self.tap_host, self.taskbars.first()) {
             tap.ensure_attached(primary.hwnd);
         }
 
+        let autohide = query_taskbar_autohide();
         let overlay = query_shell_overlay_state();
         let monitor_summaries = collect_monitor_window_summaries();
 
         let mut any_custom_backdrop = false;
         let mut any_hide_border = false;
 
+        self.sync_shapes(autohide, &monitor_summaries);
+
         for tb in &mut self.taskbars {
+            // In Windows Auto-Hide mode, never style or disturb `Shell_TrayWnd` while it is
+            // collapsed off-edge (2px peek strip). Style it the instant it slides onto screen.
+            if autohide {
+                let revealed = query_taskbar_and_monitor_rects(tb.hwnd, tb.monitor)
+                    .is_some_and(|(tb_rect, mon_rect)| is_taskbar_revealed(tb_rect, mon_rect));
+                if !revealed {
+                    tb.last_applied = None;
+                    continue;
+                }
+            }
+
             let summary = monitor_summaries
                 .get(&(tb.monitor.0 as usize))
                 .copied()
@@ -120,8 +240,14 @@ impl EngineContext {
             }
         }
 
-        if let Some(tap) = &mut self.tap_host {
+        if (force
+            || self.tap_suppressed != any_custom_backdrop
+            || self.tap_hide_border != any_hide_border)
+            && let Some(tap) = &mut self.tap_host
+        {
             tap.set_xaml_suppression(any_custom_backdrop, any_hide_border);
+            self.tap_suppressed = any_custom_backdrop;
+            self.tap_hide_border = any_hide_border;
         }
     }
 }
@@ -249,14 +375,22 @@ fn run_engine_thread(
         return;
     };
 
+    // UI Automation (dynamic shape mode) is a COM client. MTA keeps its cross-process calls from
+    // pumping this thread's messages, so WinEvent callbacks never re-enter mid-measurement.
+    let _com = ComGuard::init(COINIT_MULTITHREADED).ok();
+
     let hooks = install_hooks();
     debug!(hook_count = hooks.len(), "installed taskbar WinEvent hooks");
 
     let mut ctx = EngineContext {
+        engine_hwnd: hwnd.raw(),
+        probe: None,
         config,
         pending_config,
         taskbars: Vec::new(),
         tap_host: TapHost::create(),
+        tap_suppressed: false,
+        tap_hide_border: false,
     };
     ctx.reconcile(true);
 
@@ -340,11 +474,20 @@ unsafe extern "system" fn win_event_proc(
     }
 
     if event == EVENT_OBJECT_LOCATIONCHANGE {
-        // Only react to location changes on top-level zoomed/visible windows to stay lean.
-        // SAFETY: Safe read-only Win32 window state checks.
-        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-        if !visible {
-            return;
+        // React ONLY to tracked taskbars (Auto-Hide slide up/down) or the visible foreground window.
+        let is_taskbar = TASKBAR_CTX.with(|slot| {
+            slot.try_borrow()
+                .ok()
+                .and_then(|b| b.as_ref().map(|ctx| ctx.is_tracked_taskbar(hwnd)))
+                .unwrap_or(false)
+        });
+        if !is_taskbar {
+            // SAFETY: Safe read-only Win32 window state checks.
+            let fg = unsafe { GetForegroundWindow() };
+            let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            if hwnd != fg || !visible {
+                return;
+            }
         }
     }
 
@@ -392,6 +535,21 @@ unsafe extern "system" fn engine_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_TIMER if wparam.0 == SHAPE_MEASURE_TIMER => {
+            // SAFETY: Stops the one-shot timer armed by `sync_shapes` on this window.
+            let _ = unsafe { KillTimer(Some(hwnd), SHAPE_MEASURE_TIMER) };
+            TASKBAR_CTX.with(|slot| {
+                if let Ok(mut borrow) = slot.try_borrow_mut()
+                    && let Some(ctx) = borrow.as_mut()
+                    && ctx.config.enabled
+                    && ctx.measure_layouts()
+                {
+                    // Re-arms the timer once more; the next measurement finds no change and stops.
+                    ctx.reconcile(false);
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_STOP => {
             // SAFETY: Exits this thread's message loop cleanly.
             unsafe { PostQuitMessage(0) };
@@ -435,7 +593,7 @@ fn enumerate_taskbars() -> Vec<(HWND, HMONITOR)> {
     result
 }
 
-fn collect_monitor_window_summaries() -> HashMap<usize, MonitorWindowSummary> {
+fn collect_monitor_window_summaries() -> MonitorSummaries {
     let mut map: HashMap<usize, MonitorWindowSummary> = HashMap::new();
     let ptr = (&raw mut map) as isize;
     // SAFETY: `enum_windows_proc` runs synchronously inside EnumWindows while `map` is alive on this stack.
@@ -540,6 +698,37 @@ fn query_shell_overlay_state() -> ShellOverlayState {
     }
 
     overlay
+}
+
+fn query_taskbar_autohide() -> bool {
+    let mut data = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Queries Windows Shell taskbar Auto-Hide state via SHAppBarMessage(ABM_GETSTATE).
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &raw mut data) };
+    (state & (ABS_AUTOHIDE as usize)) != 0
+}
+
+fn query_taskbar_and_monitor_rects(hwnd: HWND, monitor: HMONITOR) -> Option<(Rect, Rect)> {
+    let mut tb_r = RECT::default();
+    // SAFETY: `tb_r` is a valid mutable RECT for GetWindowRect.
+    if unsafe { GetWindowRect(hwnd, &raw mut tb_r) }.is_err() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is initialized to exact MONITORINFO size.
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return None;
+    }
+    let m = info.rcMonitor;
+    Some((
+        Rect::new(tb_r.left, tb_r.top, tb_r.right, tb_r.bottom),
+        Rect::new(m.left, m.top, m.right, m.bottom),
+    ))
 }
 
 fn query_battery_saver() -> bool {

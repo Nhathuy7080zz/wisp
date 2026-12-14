@@ -17,9 +17,11 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
+use windows::System::{DispatcherQueue, DispatcherQueueHandler};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HANDLE, S_FALSE, S_OK,
 };
@@ -62,13 +64,16 @@ pub enum TargetKind {
     Stroke,
 }
 
+/// XAML type of the taskbar root; only backgrounds below it are styled, so the identically named
+/// `BackgroundFill`/`BackgroundStroke` of the thumbnail hover flyout (`Taskbar.FlyoutFrame`) are left alone.
+const TASKBAR_FRAME_TYPE: &str = "Taskbar.TaskbarFrame";
+
 /// Pure classifier deciding whether a XAML element is a taskbar background fill/stroke target.
 #[must_use]
 pub fn classify_taskbar_element(
     name: &str,
     element_type: &str,
-    has_taskbar_ancestor: bool,
-    ancestry_known: bool,
+    has_taskbar_frame_ancestor: bool,
 ) -> Option<TargetKind> {
     let kind = if name == "BackgroundFill" {
         TargetKind::Fill
@@ -85,7 +90,7 @@ pub fn classify_taskbar_element(
         return None;
     }
 
-    if ancestry_known && !has_taskbar_ancestor {
+    if !has_taskbar_frame_ancestor {
         return None;
     }
 
@@ -176,6 +181,10 @@ struct TapSharedState {
     tree_nodes: HashMap<InstanceHandle, (InstanceHandle, String)>,
     tracked: Vec<TrackedElement>,
     watcher: Option<JoinHandle<()>>,
+    /// Dispatcher of the taskbar's XAML thread. `IVisualTreeService::SetProperty` only succeeds
+    /// on that thread (it returns `E_FAIL` from the watcher thread), so every write after the
+    /// initial tree replay is queued here.
+    ui_dispatcher: Option<DispatcherQueue>,
 }
 
 impl TapSharedState {
@@ -187,24 +196,23 @@ impl TapSharedState {
             tree_nodes: HashMap::new(),
             tracked: Vec::new(),
             watcher: None,
+            ui_dispatcher: None,
         }
     }
 
-    fn has_taskbar_ancestor(&self, mut handle: InstanceHandle) -> (bool, bool) {
+    fn has_taskbar_frame_ancestor(&self, mut handle: InstanceHandle) -> bool {
         let mut hops = 0usize;
-        let mut saw_any = false;
         while handle != 0 && hops < 32 {
             let Some((parent, ty)) = self.tree_nodes.get(&handle) else {
                 break;
             };
-            saw_any = true;
-            if ty.contains("Taskbar") || ty.contains("taskbar") {
-                return (true, true);
+            if ty == TASKBAR_FRAME_TYPE {
+                return true;
             }
             handle = *parent;
             hops += 1;
         }
-        (false, saw_any)
+        false
     }
 
     fn ensure_zero_handle(&mut self) -> Option<InstanceHandle> {
@@ -589,6 +597,10 @@ unsafe extern "system" fn tap_on_visual_tree_change(
         let Ok(mut st) = obj_ref.state.lock() else {
             return;
         };
+        if st.ui_dispatcher.is_none() {
+            // Tree notifications arrive on the XAML thread that owns the taskbar elements.
+            st.ui_dispatcher = DispatcherQueue::GetForCurrentThread().ok();
+        }
 
         match mutation_type {
             VisualMutationType::Add => {
@@ -599,12 +611,13 @@ unsafe extern "system" fn tap_on_visual_tree_change(
                 st.tree_nodes
                     .insert(element.handle, (relation.parent, ty.clone()));
 
-                let (has_tb_ancestor, ancestry_known) = st.has_taskbar_ancestor(relation.parent);
-                if let Some(kind) =
-                    classify_taskbar_element(&name, &ty, has_tb_ancestor, ancestry_known)
+                let has_frame = st.has_taskbar_frame_ancestor(relation.parent);
+                if let Some(kind) = classify_taskbar_element(&name, &ty, has_frame)
                     && !st.tracked.iter().any(|e| e.handle == element.handle)
                 {
-                    let opacity_wide = wide_null("Opacity");
+                    // Build 26300 rejects the bare "Opacity" name with E_INVALIDARG; the
+                    // owner-qualified name resolves on every build.
+                    let opacity_wide = wide_null("UIElement.Opacity");
                     let prop_idx = st
                         .vts
                         .as_ref()
@@ -690,29 +703,71 @@ fn run_tap_watcher(state: &Arc<Mutex<TapSharedState>>, daemon_pid: u32, cb_raw_u
         let wait_res = unsafe { WaitForMultipleObjects(&wait_handles[..count], false, INFINITE) };
         let daemon_exited = count == 2 && wait_res.0 == 1;
 
-        let Ok(mut st) = state.lock() else {
-            break;
+        let (shutdown, dispatcher) = {
+            let Ok(st) = state.lock() else {
+                break;
+            };
+            let shutdown = daemon_exited
+                || st
+                    .control
+                    .as_ref()
+                    .is_none_or(|c| c.block().shutdown_requested.load(Ordering::Acquire) != 0);
+            (shutdown, st.ui_dispatcher.clone())
         };
 
-        let shutdown = daemon_exited
-            || st
-                .control
-                .as_ref()
-                .is_none_or(|c| c.block().shutdown_requested.load(Ordering::Acquire) != 0);
-
         if shutdown {
-            st.restore_all();
-            if let Some(vts) = st.vts.take() {
-                // SAFETY: `cb_raw_usize` is the exact callback pointer retained for this thread's lifetime.
-                let _ = unsafe { vts.unadvise(cb_raw_usize as *mut c_void) };
-            }
-            st.tracked.clear();
-            st.sync_active_count();
+            let teardown = move |st: &mut TapSharedState| {
+                st.restore_all();
+                if let Some(vts) = st.vts.take() {
+                    // SAFETY: `cb_raw_usize` is the callback advised in `SetSite`; XAML still holds
+                    // its reference to it, so the object is alive until this unadvise releases it.
+                    let _ = unsafe { vts.unadvise(cb_raw_usize as *mut c_void) };
+                }
+                st.tracked.clear();
+                st.sync_active_count();
+            };
+            // Wait (bounded) so the watcher's COM reference outlives the queued teardown.
+            let _ = run_on_ui_thread(
+                state,
+                dispatcher.as_ref(),
+                teardown,
+                Some(Duration::from_secs(2)),
+            );
             break;
         }
 
-        st.apply_all();
+        run_on_ui_thread(state, dispatcher.as_ref(), TapSharedState::apply_all, None);
     }
+}
+
+/// Runs `job` against the shared state on the taskbar XAML thread, or inline when no dispatcher
+/// was captured (no tree notification ever arrived, so there is nothing thread-bound to touch).
+/// With `wait`, blocks up to that long for the job to finish and reports whether it did.
+fn run_on_ui_thread(
+    state: &Arc<Mutex<TapSharedState>>,
+    dispatcher: Option<&DispatcherQueue>,
+    job: impl Fn(&mut TapSharedState) + Send + Sync + 'static,
+    wait: Option<Duration>,
+) -> bool {
+    let Some(dispatcher) = dispatcher else {
+        if let Ok(mut st) = state.lock() {
+            job(&mut st);
+        }
+        return true;
+    };
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    let state = Arc::clone(state);
+    let handler = DispatcherQueueHandler::new(move || {
+        if let Ok(mut st) = state.lock() {
+            job(&mut st);
+        }
+        let _ = done_tx.try_send(());
+        Ok(())
+    });
+    if !dispatcher.TryEnqueue(&handler).unwrap_or(false) {
+        return false;
+    }
+    wait.is_none_or(|timeout| done_rx.recv_timeout(timeout).is_ok())
 }
 
 // ============================================================================
@@ -853,41 +908,21 @@ mod tests {
     #[test]
     fn classifies_win11_taskbar_xaml_background_elements_safely() {
         assert_eq!(
-            classify_taskbar_element(
-                "BackgroundFill",
-                "Windows.UI.Xaml.Shapes.Rectangle",
-                true,
-                true
-            ),
+            classify_taskbar_element("BackgroundFill", "Windows.UI.Xaml.Shapes.Rectangle", true),
             Some(TargetKind::Fill)
         );
         assert_eq!(
-            classify_taskbar_element(
-                "BackgroundStroke",
-                "Windows.UI.Xaml.Shapes.Rectangle",
-                true,
-                true
-            ),
+            classify_taskbar_element("BackgroundStroke", "Windows.UI.Xaml.Shapes.Rectangle", true),
             Some(TargetKind::Stroke)
         );
-        // Rejects non-taskbar controls when ancestry is known.
+        // Rejects the hover-flyout background (not below `Taskbar.TaskbarFrame`).
         assert_eq!(
-            classify_taskbar_element(
-                "BackgroundFill",
-                "Windows.UI.Xaml.Shapes.Rectangle",
-                false,
-                true
-            ),
+            classify_taskbar_element("BackgroundFill", "Windows.UI.Xaml.Shapes.Rectangle", false),
             None
         );
         // Rejects unrelated element names inside TaskbarFrame (icons, buttons, clock).
         assert_eq!(
-            classify_taskbar_element(
-                "SystemTrayIcon",
-                "Windows.UI.Xaml.Controls.Grid",
-                true,
-                true
-            ),
+            classify_taskbar_element("SystemTrayIcon", "Windows.UI.Xaml.Controls.Grid", true),
             None
         );
     }

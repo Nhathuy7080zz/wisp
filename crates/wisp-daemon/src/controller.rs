@@ -16,9 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
+    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
+use wisp_core::ipc::{DaemonStatus, IpcRequest, IpcResponse, MonitorStatusInfo};
 use wisp_core::win32::{OwnedHwnd, wide_null};
 use wisp_core::{PauseReason, PauseState, WispConfig};
 use wisp_pause::PauseMonitor;
@@ -27,7 +28,10 @@ use wisp_tweaks::TweaksEngine;
 use wisp_volume::VolumeEngine;
 use wisp_wallpaper::WallpaperEngine;
 
-use crate::diagnostics::ResourceSnapshot;
+use crate::diagnostics::{ResourceSnapshot, TelemetrySampler, query_taskbar_autohide};
+use crate::ipc_server::IpcServer;
+use crate::logging;
+use crate::startup::sync_start_with_windows;
 use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayIcon};
 use crate::watcher::ConfigWatcher;
 
@@ -37,6 +41,7 @@ pub const WM_APP_TRAY: u32 = WM_APP + 1;
 pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 2;
 pub const WM_APP_QUIT: u32 = WM_APP + 3;
 pub const WM_APP_PAUSE_CHANGED: u32 = WM_APP + 4;
+pub const WM_APP_IPC: u32 = WM_APP + 5;
 
 /// Runtime options passed from CLI.
 #[derive(Debug, Clone)]
@@ -53,6 +58,8 @@ struct ControllerState {
     manual_paused: bool,
     pending_pause_state: Arc<Mutex<Option<PauseState>>>,
     taskbar_created_msg: u32,
+    telemetry: TelemetrySampler,
+    ipc_server: Option<IpcServer>,
     tray: Option<TrayIcon>,
     pause_monitor: Option<PauseMonitor>,
     taskbar_engine: Option<TaskbarEngine>,
@@ -87,8 +94,8 @@ impl ControllerState {
         }
     }
 
-    fn toggle_manual_pause(&mut self) {
-        self.manual_paused = !self.manual_paused;
+    fn set_manual_paused(&mut self, paused: bool) {
+        self.manual_paused = paused;
         if let Some(monitor) = &self.pause_monitor {
             monitor.set_manual_paused(self.manual_paused);
         } else {
@@ -101,6 +108,35 @@ impl ControllerState {
         }
     }
 
+    fn toggle_manual_pause(&mut self) {
+        self.set_manual_paused(!self.manual_paused);
+    }
+
+    fn apply_new_config(&mut self, new_cfg: WispConfig) {
+        if new_cfg == self.config {
+            return;
+        }
+        if new_cfg.general.start_with_windows != self.config.general.start_with_windows {
+            sync_start_with_windows(new_cfg.general.start_with_windows, &self.config_path);
+        }
+        if let Some(monitor) = &self.pause_monitor {
+            monitor.update_config(new_cfg.pause.clone());
+        }
+        if let Some(taskbar) = &self.taskbar_engine {
+            taskbar.update_config(new_cfg.taskbar.clone());
+        }
+        if let Some(volume) = &self.volume_engine {
+            volume.update_config(new_cfg.volume.clone());
+        }
+        if let Some(wallpaper) = &mut self.wallpaper_engine {
+            wallpaper.update_config(new_cfg.wallpaper.clone());
+        }
+        if let Some(tweaks) = &mut self.tweaks_engine {
+            tweaks.update_config(new_cfg.tweaks.clone());
+        }
+        self.config = new_cfg;
+    }
+
     fn reload_config(&mut self) {
         match WispConfig::load_or_default(&self.config_path) {
             Ok(new_cfg) => {
@@ -109,22 +145,7 @@ impl ControllerState {
                         "reloaded configuration from '{}'",
                         self.config_path.display()
                     );
-                    if let Some(monitor) = &self.pause_monitor {
-                        monitor.update_config(new_cfg.pause.clone());
-                    }
-                    if let Some(taskbar) = &self.taskbar_engine {
-                        taskbar.update_config(new_cfg.taskbar.clone());
-                    }
-                    if let Some(volume) = &self.volume_engine {
-                        volume.update_config(new_cfg.volume.clone());
-                    }
-                    if let Some(wallpaper) = &mut self.wallpaper_engine {
-                        wallpaper.update_config(new_cfg.wallpaper.clone());
-                    }
-                    if let Some(tweaks) = &mut self.tweaks_engine {
-                        tweaks.update_config(new_cfg.tweaks.clone());
-                    }
-                    self.config = new_cfg;
+                    self.apply_new_config(new_cfg);
                 }
             }
             Err(err) => {
@@ -132,6 +153,169 @@ impl ControllerState {
                     "failed to reload config '{}'; keeping previous valid config: {err}",
                     self.config_path.display()
                 );
+            }
+        }
+    }
+
+    fn build_status(&mut self) -> DaemonStatus {
+        let (cpu_percent, working_set_mb, private_mb) = self.telemetry.sample();
+        let (monitors_raw, _) = wisp_wallpaper::host::enumerate_monitors();
+        let monitors = monitors_raw
+            .into_iter()
+            .map(|m| MonitorStatusInfo {
+                index: m.index,
+                name: m.name,
+                width: m.bounds.width(),
+                height: m.bounds.height(),
+                is_primary: m.is_primary,
+            })
+            .collect();
+        let (paused, pause_reason) = match &self.pause_state {
+            PauseState::Running => (false, None),
+            PauseState::Paused(reason) => (true, Some(reason.to_string())),
+        };
+        let (current_fps, active_wallpaper_monitors) = self
+            .wallpaper_engine
+            .as_ref()
+            .map_or((0.0, 0), |w| (w.current_fps(), w.active_monitor_count()));
+        let volume_hook_installed = self
+            .volume_engine
+            .as_ref()
+            .is_some_and(VolumeEngine::is_hook_installed);
+
+        DaemonStatus {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_secs: self.telemetry.uptime_secs(),
+            paused,
+            pause_reason,
+            cpu_percent,
+            working_set_mb,
+            private_mb,
+            current_fps,
+            active_wallpaper_monitors,
+            monitors,
+            taskbar_autohide: query_taskbar_autohide(),
+            volume_hook_installed,
+            config_path: self.config_path.display().to_string(),
+            log_path: logging::log_file_path().display().to_string(),
+            config: self.config.clone(),
+        }
+    }
+
+    fn handle_ipc_request(&mut self, request: IpcRequest) -> (IpcResponse, bool) {
+        match request {
+            IpcRequest::Ping => (IpcResponse::Ok, false),
+            IpcRequest::GetStatus => (
+                IpcResponse::Status {
+                    status: Box::new(self.build_status()),
+                },
+                false,
+            ),
+            IpcRequest::ApplyConfig { config } => {
+                if let Err(err) = config.validate() {
+                    return (
+                        IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
+                }
+                if let Err(err) = config.save_atomic(&self.config_path) {
+                    return (
+                        IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
+                }
+                info!("applied live configuration via Named Pipe IPC");
+                self.apply_new_config(*config);
+                (
+                    IpcResponse::Status {
+                        status: Box::new(self.build_status()),
+                    },
+                    false,
+                )
+            }
+            IpcRequest::TogglePause => {
+                self.toggle_manual_pause();
+                (
+                    IpcResponse::Status {
+                        status: Box::new(self.build_status()),
+                    },
+                    false,
+                )
+            }
+            IpcRequest::SetManualPaused { paused } => {
+                self.set_manual_paused(paused);
+                (
+                    IpcResponse::Status {
+                        status: Box::new(self.build_status()),
+                    },
+                    false,
+                )
+            }
+            IpcRequest::ReloadConfig => {
+                self.reload_config();
+                (
+                    IpcResponse::Status {
+                        status: Box::new(self.build_status()),
+                    },
+                    false,
+                )
+            }
+            IpcRequest::ResetDefaults => {
+                let default_cfg = WispConfig::default();
+                if let Err(err) = default_cfg.save_atomic(&self.config_path) {
+                    return (
+                        IpcResponse::Error {
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
+                }
+                self.apply_new_config(default_cfg);
+                (
+                    IpcResponse::Status {
+                        status: Box::new(self.build_status()),
+                    },
+                    false,
+                )
+            }
+            IpcRequest::RestartDaemon => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let cur_pid = std::process::id().to_string();
+                    match Command::new(exe)
+                        .arg("--config")
+                        .arg(&self.config_path)
+                        .arg("--wait-pid")
+                        .arg(cur_pid)
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                    {
+                        Ok(child) => {
+                            info!(
+                                next_pid = child.id(),
+                                "spawned replacement daemon for clean restart"
+                            );
+                            (IpcResponse::Ok, true)
+                        }
+                        Err(err) => (
+                            IpcResponse::Error {
+                                message: format!("failed to spawn replacement daemon: {err}"),
+                            },
+                            false,
+                        ),
+                    }
+                } else {
+                    (
+                        IpcResponse::Error {
+                            message: "failed to resolve current daemon executable path".to_string(),
+                        },
+                        false,
+                    )
+                }
             }
         }
     }
@@ -282,6 +466,24 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
     .context("failed to start wallpaper engine")?;
     let journal_path = WispConfig::state_dir().join("restore.toml");
     let tweaks_engine = TweaksEngine::start(initial_config.tweaks.clone(), journal_path);
+    if !options.smoke_test && !options.soak_test {
+        sync_start_with_windows(
+            initial_config.general.start_with_windows,
+            &options.config_path,
+        );
+    }
+
+    let ipc_server = if !options.smoke_test && !options.soak_test {
+        match IpcServer::start(hwnd.raw(), WM_APP_IPC) {
+            Ok(srv) => Some(srv),
+            Err(err) => {
+                warn!("failed to start Named Pipe IPC server: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let state = Box::new(RefCell::new(ControllerState {
         config_path: options.config_path.clone(),
@@ -290,6 +492,8 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         manual_paused: initial_manual,
         pending_pause_state,
         taskbar_created_msg,
+        telemetry: TelemetrySampler::new(),
+        ipc_server,
         tray: None,
         pause_monitor: Some(pause_monitor),
         taskbar_engine: Some(taskbar_engine),
@@ -317,13 +521,17 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         // Run 25 Pause <-> Resume cycles across all engines and verify zero OS handle growth.
         // SAFETY: `state_ptr` is uniquely owned on this thread before entering the message loop.
         let st_ref = unsafe { &*state_ptr };
-        // Warm-up cycle 0 so one-time OS/thread lazy caches settle before baseline measurement.
+        // Warm-up cycle 0 so async wallpaper D3D11/MF/DComp init and lazy OS caches settle
+        // BEFORE capturing the handle baseline.
         {
             let mut st = st_ref.borrow_mut();
+            if st.config.wallpaper.enabled {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            }
             st.apply_pause_state(PauseState::Paused(PauseReason::FullscreenExclusive));
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::thread::sleep(std::time::Duration::from_millis(30));
             st.apply_pause_state(PauseState::Running);
-            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let before = ResourceSnapshot::capture();
         for cycle in 1..=25 {
@@ -384,6 +592,7 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, 0);
         let boxed = Box::from_raw(state_ptr);
         let mut st = boxed.borrow_mut();
+        st.ipc_server = None;
         st.tweaks_engine = None;
         st.wallpaper_engine = None;
         st.volume_engine = None;
@@ -464,6 +673,30 @@ unsafe extern "system" fn controller_wnd_proc(
                 }
                 return LRESULT(0);
             }
+            WM_APP_IPC => {
+                let mut should_quit = false;
+                loop {
+                    let pending = cell
+                        .borrow()
+                        .ipc_server
+                        .as_ref()
+                        .and_then(IpcServer::pop_request);
+                    let Some(item) = pending else {
+                        break;
+                    };
+                    let (resp, quit_after) = cell.borrow_mut().handle_ipc_request(item.request);
+                    let _ = item.reply_tx.send(resp);
+                    if quit_after {
+                        should_quit = true;
+                        break;
+                    }
+                }
+                if should_quit {
+                    // SAFETY: Terminates daemon cleanly after spawning replacement process.
+                    unsafe { PostQuitMessage(0) };
+                }
+                return LRESULT(0);
+            }
             WM_APP_QUIT => {
                 // SAFETY: PostQuitMessage terminates GetMessageW cleanly.
                 unsafe { PostQuitMessage(0) };
@@ -497,6 +730,16 @@ unsafe extern "system" fn controller_wnd_proc(
                 }
                 if let Some(wallpaper) = &mut st.wallpaper_engine {
                     wallpaper.notify_shell_or_display_change();
+                }
+                return LRESULT(0);
+            }
+            WM_SETTINGCHANGE => {
+                let st = cell.borrow();
+                if let Some(taskbar) = &st.taskbar_engine {
+                    taskbar.notify_shell_refresh();
+                }
+                if let Some(volume) = &st.volume_engine {
+                    volume.refresh_taskbar_rects();
                 }
                 return LRESULT(0);
             }

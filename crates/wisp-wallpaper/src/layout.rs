@@ -9,6 +9,16 @@ pub struct MonitorWallpaperAssignment {
     pub monitor: MonitorInfo,
     pub video_path: PathBuf,
     pub scale: ScaleMode,
+    pub max_fps: u32,
+}
+
+/// Normalized `[0.0, 1.0]` video source rectangle matching Media Foundation's `MFVideoNormalizedRect`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormalizedRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
 /// Maps a monitor's virtual-screen bounds into coordinates relative to the desktop host window
@@ -60,6 +70,28 @@ pub fn compute_scale_rects(
                 (Rect::new(0, top, vw, top + crop_h), full_dst)
             }
         }
+        ScaleMode::Center => {
+            // 1:1 pixel mapping centered on target: crop symmetrically if video > target,
+            // or place centered inside target if video < target.
+            let (src_l, src_r, dst_l, dst_r) = if vw >= tw {
+                let left = (vw - tw) / 2;
+                (left, left + tw, 0, tw)
+            } else {
+                let left = (tw - vw) / 2;
+                (0, vw, left, left + vw)
+            };
+            let (src_t, src_b, dst_t, dst_b) = if vh >= th {
+                let top = (vh - th) / 2;
+                (top, top + th, 0, th)
+            } else {
+                let top = (th - vh) / 2;
+                (0, vh, top, top + vh)
+            };
+            (
+                Rect::new(src_l, src_t, src_r, src_b),
+                Rect::new(dst_l, dst_t, dst_r, dst_b),
+            )
+        }
         ScaleMode::Fit => {
             let video_aspect = f64::from(vw) / f64::from(vh);
             let target_aspect = f64::from(tw) / f64::from(th);
@@ -105,6 +137,7 @@ pub fn resolve_monitor_assignments(
                     monitor: monitor.clone(),
                     video_path: PathBuf::from(override_cfg.video_path.trim()),
                     scale: override_cfg.scale,
+                    max_fps: config.max_fps,
                 });
             }
         } else if !config.video_path.trim().is_empty() {
@@ -112,10 +145,33 @@ pub fn resolve_monitor_assignments(
                 monitor: monitor.clone(),
                 video_path: PathBuf::from(config.video_path.trim()),
                 scale: config.scale,
+                max_fps: config.max_fps,
             });
         }
     }
     out
+}
+
+/// Converts `(video_w, video_h, target_w, target_h, mode)` into `(NormalizedRect, Rect)`
+/// suitable for `IMFMediaEngineEx::UpdateVideoStream`.
+#[must_use]
+pub fn compute_normalized_video_rects(
+    video_w: u32,
+    video_h: u32,
+    target_w: u32,
+    target_h: u32,
+    mode: ScaleMode,
+) -> (NormalizedRect, Rect) {
+    let vw = video_w.max(1) as f32;
+    let vh = video_h.max(1) as f32;
+    let (src, dst) = compute_scale_rects(video_w, video_h, target_w, target_h, mode);
+    let norm = NormalizedRect {
+        left: (src.left as f32 / vw).clamp(0.0, 1.0),
+        top: (src.top as f32 / vh).clamp(0.0, 1.0),
+        right: (src.right as f32 / vw).clamp(0.0, 1.0),
+        bottom: (src.bottom as f32 / vh).clamp(0.0, 1.0),
+    };
+    (norm, dst)
 }
 
 /// Computes how long to wait before presenting a decoded video sample whose Media Foundation
@@ -256,6 +312,27 @@ mod tests {
     }
 
     #[test]
+    fn scale_center_handles_smaller_and_larger_videos() {
+        // Smaller video 1280x720 centered on 1920x1080 -> dst (320, 180, 1600, 900).
+        let (src, dst) = compute_scale_rects(1280, 720, 1920, 1080, ScaleMode::Center);
+        assert_eq!(src, Rect::new(0, 0, 1280, 720));
+        assert_eq!(dst, Rect::new(320, 180, 1600, 900));
+
+        // Larger video 3840x2160 centered on 1920x1080 -> src (960, 540, 2880, 1620), full dst.
+        let (src2, dst2) = compute_scale_rects(3840, 2160, 1920, 1080, ScaleMode::Center);
+        assert_eq!(src2, Rect::new(960, 540, 2880, 1620));
+        assert_eq!(dst2, Rect::new(0, 0, 1920, 1080));
+
+        let (norm, dst_norm) =
+            compute_normalized_video_rects(3840, 2160, 1920, 1080, ScaleMode::Center);
+        assert!((norm.left - 0.25).abs() < 1e-4);
+        assert!((norm.top - 0.25).abs() < 1e-4);
+        assert!((norm.right - 0.75).abs() < 1e-4);
+        assert!((norm.bottom - 0.75).abs() < 1e-4);
+        assert_eq!(dst_norm, Rect::new(0, 0, 1920, 1080));
+    }
+
+    #[test]
     fn resolves_per_monitor_overrides_and_defaults() {
         let monitors = vec![
             MonitorInfo {
@@ -277,6 +354,9 @@ mod tests {
             enabled: true,
             video_path: "C:\\default.mp4".to_string(),
             scale: ScaleMode::Fill,
+            max_fps: 0,
+            library_folders: Vec::new(),
+            library_files: Vec::new(),
             monitors: vec![MonitorWallpaperConfig {
                 monitor_index: 1,
                 video_path: "C:\\second.mp4".to_string(),

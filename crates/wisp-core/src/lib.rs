@@ -2,6 +2,7 @@ pub mod color;
 pub mod config;
 pub mod error;
 pub mod geometry;
+pub mod ipc;
 pub mod state;
 pub mod tap_ipc;
 
@@ -10,10 +11,10 @@ pub mod win32;
 
 pub use color::RgbaColor;
 pub use config::{
-    GeneralConfig, MonitorWallpaperConfig, PauseConfig, ScaleMode, TaskbarAlignment,
-    TaskbarAppearance, TaskbarConfig, TaskbarStyle, TweaksConfig, VolumeConfig, WallpaperConfig,
-    WispConfig,
+    GeneralConfig, MonitorWallpaperConfig, PauseConfig, ScaleMode, ShapeMargins,
+    TASKBAR_SHAPE_MAX_PX, TaskbarAlignment, TaskbarAppearance, TaskbarConfig, TaskbarShapeConfig,
+    TaskbarStyle, TweaksConfig, UiLanguage, VolumeConfig, WallpaperConfig, WispConfig,
 };
 pub use error::ConfigError;
-pub use geometry::{MonitorInfo, Rect};
+pub use geometry::{MonitorInfo, Rect, is_taskbar_revealed};
 pub use state::{PauseReason, PauseState};

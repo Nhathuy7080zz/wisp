@@ -1,12 +1,14 @@
 use std::path::Path;
 
 use tracing::{debug, info, warn};
-use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_DECODER, D3D11_BIND_SHADER_RESOURCE, ID3D11Texture2D,
+};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample,
     IMFSourceReader, MF_LOW_LATENCY, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
     MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
-    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_DISABLE_DXVA,
+    MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_D3D11_BIND_FLAGS, MF_SOURCE_READER_DISABLE_DXVA,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_STREAMTICK, MF_VERSION, MFCreateAttributes,
     MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_LITE, MFShutdown,
@@ -77,14 +79,15 @@ impl ZeroCopyVideoDecoder {
 
         // 1. Configure SourceReader attributes for 100% GPU DXVA hardware decoding.
         let mut attrs: Option<IMFAttributes> = None;
-        // SAFETY: Allocates an IMFAttributes store with capacity 4.
-        unsafe { MFCreateAttributes(&raw mut attrs, 4) }
+        // SAFETY: Allocates an IMFAttributes store with capacity 5.
+        unsafe { MFCreateAttributes(&raw mut attrs, 5) }
             .map_err(|e| WallpaperError::win("MFCreateAttributes", e))?;
         let attrs = attrs.ok_or_else(|| {
             WallpaperError::HardwareDecodeUnavailable("MFCreateAttributes returned null".into())
         })?;
 
         // SAFETY: Binds IMFDXGIDeviceManager and explicitly enables hardware MFTs & DXVA.
+        // Keep MF_LOW_LATENCY = 0 so DXVA H.264/HEVC pipelining stays active (prevents 2x VDBox load).
         unsafe {
             attrs
                 .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, dxgi_manager)
@@ -100,6 +103,12 @@ impl ZeroCopyVideoDecoder {
             attrs
                 .SetUINT32(&MF_LOW_LATENCY, 0)
                 .map_err(|e| WallpaperError::win("SetUINT32(MF_LOW_LATENCY)", e))?;
+            // Best-effort: shader-readable DXVA arrays let the presenter convert + scale on the 3D
+            // engine in one pass. Drivers that ignore it fall back to VideoProcessorBlt.
+            let _ = attrs.SetUINT32(
+                &MF_SOURCE_READER_D3D11_BIND_FLAGS,
+                (D3D11_BIND_DECODER.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            );
         }
 
         let wide_path = wide_null(&video_path.to_string_lossy());
@@ -237,18 +246,24 @@ impl ZeroCopyVideoDecoder {
         })
     }
 
-    fn rewind_to_start(&self) -> Result<(), WallpaperError> {
+    /// Seeks cleanly to a 100ns timestamp and flushes the decoder pipeline.
+    pub fn seek_to_100ns(&self, pts_100ns: i64) -> Result<(), WallpaperError> {
         let first_video = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-        let zero_pos = PROPVARIANT::from(0i64);
-        // SAFETY: Seeks to 0 (100ns units) and flushes the decoder pipeline to clear EOS/stale frames.
+        let pos = PROPVARIANT::from(pts_100ns.max(0));
+        // SAFETY: Seeks to `pts_100ns` (100ns units) and flushes queued samples cleanly.
         unsafe {
             self.reader
-                .SetCurrentPosition(&GUID::zeroed(), &raw const zero_pos)
-                .map_err(|e| WallpaperError::win("SetCurrentPosition(0)", e))?;
+                .SetCurrentPosition(&GUID::zeroed(), &raw const pos)
+                .map_err(|e| WallpaperError::win("SetCurrentPosition", e))?;
             self.reader
                 .Flush(first_video)
                 .map_err(|e| WallpaperError::win("Flush(FIRST_VIDEO)", e))?;
         }
+        Ok(())
+    }
+
+    fn rewind_to_start(&self) -> Result<(), WallpaperError> {
+        self.seek_to_100ns(0)?;
         debug!("looped video stream cleanly back to 0");
         Ok(())
     }

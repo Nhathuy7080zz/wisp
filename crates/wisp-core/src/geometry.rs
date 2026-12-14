@@ -86,6 +86,20 @@ impl Rect {
     }
 }
 
+/// Returns `true` when a taskbar rectangle overlaps its host monitor by more than an 8px strip
+/// in both dimensions — distinguishing a revealed taskbar from a 1–2px Auto-Hide peek strip.
+#[must_use]
+pub fn is_taskbar_revealed(taskbar_rect: Rect, monitor_rect: Rect) -> bool {
+    if taskbar_rect.is_empty() || monitor_rect.is_empty() {
+        return false;
+    }
+    let left = taskbar_rect.left.max(monitor_rect.left);
+    let top = taskbar_rect.top.max(monitor_rect.top);
+    let right = taskbar_rect.right.min(monitor_rect.right);
+    let bottom = taskbar_rect.bottom.min(monitor_rect.bottom);
+    (right - left) > 8 && (bottom - top) > 8
+}
+
 /// Snapshot of a physical display monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
@@ -143,5 +157,38 @@ mod tests {
         let empty = Rect::new(0, 0, 0, 0);
         assert!(empty.is_empty());
         assert!(!empty.covers_within_tolerance(monitor, 10));
+    }
+
+    #[test]
+    fn taskbar_revealed_distinguishes_autohide_peek_on_all_edges() {
+        let monitor = Rect::new(0, 0, 1920, 1080);
+        // Bottom edge (Windows 11 default): revealed vs 2px Auto-Hide peek strip.
+        assert!(is_taskbar_revealed(Rect::new(0, 1032, 1920, 1080), monitor));
+        assert!(!is_taskbar_revealed(
+            Rect::new(0, 1078, 1920, 1110),
+            monitor
+        ));
+
+        // Top, left, right edges revealed vs collapsed.
+        assert!(is_taskbar_revealed(Rect::new(0, 0, 1920, 48), monitor));
+        assert!(!is_taskbar_revealed(Rect::new(0, -46, 1920, 2), monitor));
+        assert!(is_taskbar_revealed(Rect::new(0, 0, 60, 1080), monitor));
+        assert!(!is_taskbar_revealed(Rect::new(-58, 0, 2, 1080), monitor));
+        assert!(is_taskbar_revealed(Rect::new(1860, 0, 1920, 1080), monitor));
+        assert!(!is_taskbar_revealed(
+            Rect::new(1918, 0, 1978, 1080),
+            monitor
+        ));
+
+        // Multi-monitor with negative X coordinates.
+        let left_mon = Rect::new(-1920, 0, 0, 1080);
+        assert!(is_taskbar_revealed(
+            Rect::new(-1920, 1032, 0, 1080),
+            left_mon
+        ));
+        assert!(!is_taskbar_revealed(
+            Rect::new(-1920, 1078, 0, 1110),
+            left_mon
+        ));
     }
 }

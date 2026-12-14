@@ -50,6 +50,9 @@ pub struct ResolvedAccent {
 
 /// Standard border flags in `ACCENT_POLICY.AccentFlags` (top/bottom/left/right borders).
 const ACCENT_FLAG_DRAW_ALL_BORDERS: u32 = 0x20 | 0x40 | 0x80 | 0x100;
+/// Tells DWM to paint `GradientColor`; without it the gradient accents fall back to the
+/// system accent colour, which is why "clear" showed a solid tinted bar.
+const ACCENT_FLAG_USE_GRADIENT_COLOR: u32 = 0x2;
 
 /// Resolves the highest-precedence `TaskbarState` for a single monitor.
 #[must_use]
@@ -93,9 +96,9 @@ pub fn resolve_accent(config: &TaskbarConfig, state: TaskbarState) -> ResolvedAc
 
     let mut color = appearance.parsed_color().unwrap_or(RgbaColor::TRANSPARENT);
     let accent_flags = if config.hide_border {
-        0
+        ACCENT_FLAG_USE_GRADIENT_COLOR
     } else {
-        ACCENT_FLAG_DRAW_ALL_BORDERS
+        ACCENT_FLAG_USE_GRADIENT_COLOR | ACCENT_FLAG_DRAW_ALL_BORDERS
     };
 
     let accent_state = match appearance.style {
@@ -208,7 +211,7 @@ mod tests {
             AccentPolicyKind::EnableTransparentGradient
         );
         assert_eq!(desktop.gradient_color_abgr, 0);
-        assert_eq!(desktop.accent_flags, 0);
+        assert_eq!(desktop.accent_flags, ACCENT_FLAG_USE_GRADIENT_COLOR);
 
         let maximized = resolve_accent(&cfg, TaskbarState::MaximizedWindow);
         assert_eq!(maximized.accent_state, AccentPolicyKind::EnableGradient);

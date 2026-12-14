@@ -1,11 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use crossbeam_channel::{RecvTimeoutError, bounded};
+use crossbeam_channel::{Sender, after, bounded, never, select};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -17,7 +15,7 @@ const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
 /// trigger a debounced reload notification to the daemon controller window.
 pub struct ConfigWatcher {
     _watcher: RecommendedWatcher,
-    stop: Arc<AtomicBool>,
+    stop_tx: Sender<()>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -61,38 +59,34 @@ impl ConfigWatcher {
             );
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop);
+        let (stop_tx, stop_rx) = bounded::<()>(1);
         let hwnd_raw = target_hwnd.0 as usize;
 
         let worker = thread::Builder::new()
             .name("wisp-config-debounce".to_string())
             .spawn(move || {
                 let mut pending_deadline: Option<Instant> = None;
-
-                while !stop_clone.load(Ordering::Relaxed) {
-                    let timeout = match pending_deadline {
-                        Some(deadline) => deadline.saturating_duration_since(Instant::now()),
-                        None => Duration::from_millis(500),
-                    };
-
-                    match rx.recv_timeout(timeout) {
-                        Ok(()) => {
+                loop {
+                    // Idle: block with zero periodic wake-ups until a file event or stop arrives.
+                    let debounce = pending_deadline.map_or_else(never, |deadline| {
+                        after(deadline.saturating_duration_since(Instant::now()))
+                    });
+                    select! {
+                        recv(rx) -> event => {
+                            if event.is_err() {
+                                break;
+                            }
                             pending_deadline = Some(Instant::now() + DEBOUNCE_WINDOW);
                         }
-                        Err(RecvTimeoutError::Timeout) => {
-                            if let Some(deadline) = pending_deadline
-                                && Instant::now() >= deadline
-                            {
-                                pending_deadline = None;
-                                let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
-                                // SAFETY: PostMessageW is thread-safe; invalid HWND simply returns an error.
-                                let _ = unsafe {
-                                    PostMessageW(Some(hwnd), reload_msg, WPARAM(0), LPARAM(0))
-                                };
-                            }
+                        recv(stop_rx) -> _ => break,
+                        recv(debounce) -> _ => {
+                            pending_deadline = None;
+                            let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+                            // SAFETY: PostMessageW is thread-safe; invalid HWND simply returns an error.
+                            let _ = unsafe {
+                                PostMessageW(Some(hwnd), reload_msg, WPARAM(0), LPARAM(0))
+                            };
                         }
-                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             })
@@ -100,7 +94,7 @@ impl ConfigWatcher {
 
         Ok(Self {
             _watcher: watcher,
-            stop,
+            stop_tx,
             worker: Some(worker),
         })
     }
@@ -108,7 +102,7 @@ impl ConfigWatcher {
 
 impl Drop for ConfigWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.stop_tx.try_send(());
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }

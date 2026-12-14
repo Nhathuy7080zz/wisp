@@ -32,13 +32,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, MSG, OBJID_WINDOW,
-    PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage,
-    REGISTER_NOTIFICATION_FLAGS, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT,
-    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    MSG, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PostMessageW,
+    PostQuitMessage, REGISTER_NOTIFICATION_FLAGS, RegisterClassW, TranslateMessage,
+    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_THICKFRAME, WTS_CONSOLE_CONNECT,
+    WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, PWSTR};
 use wisp_core::win32::{OwnedHandle, OwnedHwnd, WinEventHookGuard, wide_null};
@@ -565,9 +565,12 @@ fn query_foreground_window() -> Option<ForegroundWindowSnapshot> {
         return None;
     }
 
-    // SAFETY: IsWindowVisible and IsIconic safely inspect a window handle.
+    // SAFETY: IsWindowVisible, IsIconic, IsZoomed, and GetWindowLongW safely inspect a window handle.
     let is_visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
     let is_minimized = unsafe { IsIconic(hwnd) }.as_bool();
+    let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    let has_window_chrome = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0;
 
     let mut cloaked: u32 = 0;
     // SAFETY: DwmGetWindowAttribute writes a 4-byte cloaked mask into `cloaked`.
@@ -595,6 +598,8 @@ fn query_foreground_window() -> Option<ForegroundWindowSnapshot> {
         is_visible,
         is_minimized,
         is_cloaked,
+        is_maximized,
+        has_window_chrome,
     })
 }
 

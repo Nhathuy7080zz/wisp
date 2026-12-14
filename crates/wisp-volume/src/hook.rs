@@ -5,20 +5,24 @@ use std::thread::{self, JoinHandle};
 use crossbeam_channel::Sender;
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    FindWindowExW, FindWindowW, GetMessageW, GetWindowRect, MSG, MSLLHOOKSTRUCT, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WM_APP, WM_MOUSEWHEEL, WNDCLASSW, WS_OVERLAPPED,
+    FindWindowExW, FindWindowW, GetMessageW, GetWindowRect, IsWindowVisible, MSG, MSLLHOOKSTRUCT,
+    PostMessageW, PostQuitMessage, RegisterClassW, SetWindowsHookExW, TranslateMessage,
+    WH_MOUSE_LL, WINDOW_EX_STYLE, WM_APP, WM_MOUSEWHEEL, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 use wisp_core::win32::{OwnedHwnd, WindowsHookGuard, wide_null};
-use wisp_core::{Rect, VolumeConfig};
+use wisp_core::{Rect, VolumeConfig, is_taskbar_revealed};
 
 use crate::audio::{AudioWorker, VolumeCommand};
 use crate::error::VolumeError;
-use crate::logic::{WHEEL_DELTA, is_point_over_any_rect};
+use crate::logic::WHEEL_DELTA;
 
 const HOOK_WINDOW_CLASS: &str = "WispVolumeHookWindow";
 const WM_APP_UPDATE_CONFIG: u32 = WM_APP + 30;
@@ -26,13 +30,21 @@ const WM_APP_SET_PAUSED: u32 = WM_APP + 31;
 const WM_APP_REFRESH_RECTS: u32 = WM_APP + 32;
 const WM_APP_STOP: u32 = WM_APP + 33;
 
+#[derive(Debug, Clone, Copy)]
+struct TaskbarHitTarget {
+    hwnd_raw: usize,
+    cached_rect: Rect,
+    monitor_rect: Rect,
+}
+
 /// Global ultra-fast state accessed inside `WH_MOUSE_LL`.
 /// Strictly non-blocking (`AtomicBool`, `AtomicI32`, `RwLock::try_read`, `crossbeam_channel::try_send`)
 /// and ZERO COM calls.
 struct HookShared {
     active: AtomicBool,
+    autohide_enabled: AtomicBool,
     wheel_remainder: AtomicI32,
-    taskbar_rects: RwLock<Vec<Rect>>,
+    taskbar_targets: RwLock<Vec<TaskbarHitTarget>>,
     audio_tx: RwLock<Option<Sender<VolumeCommand>>>,
 }
 
@@ -40,8 +52,9 @@ fn hook_shared() -> &'static HookShared {
     static SHARED: OnceLock<HookShared> = OnceLock::new();
     SHARED.get_or_init(|| HookShared {
         active: AtomicBool::new(false),
+        autohide_enabled: AtomicBool::new(false),
         wheel_remainder: AtomicI32::new(0),
-        taskbar_rects: RwLock::new(Vec::new()),
+        taskbar_targets: RwLock::new(Vec::new()),
         audio_tx: RwLock::new(None),
     })
 }
@@ -381,10 +394,10 @@ unsafe extern "system" fn low_level_mouse_proc(
 
     // SAFETY: For n_code >= 0 on WH_MOUSE_LL, l_param points to a valid MSLLHOOKSTRUCT.
     let info = unsafe { &*(l_param.0 as *const MSLLHOOKSTRUCT) };
-    let over_taskbar = shared
-        .taskbar_rects
-        .try_read()
-        .is_ok_and(|rects| is_point_over_any_rect(info.pt.x, info.pt.y, &rects));
+    let autohide = shared.autohide_enabled.load(Ordering::Acquire);
+    let over_taskbar = shared.taskbar_targets.try_read().is_ok_and(|targets| {
+        is_point_over_visible_taskbar(info.pt.x, info.pt.y, &targets, autohide)
+    });
 
     // High word of mouseData is a signed 16-bit wheel delta.
     let delta = ((info.mouseData >> 16) as u16) as i16;
@@ -427,14 +440,58 @@ unsafe extern "system" fn low_level_mouse_proc(
     LRESULT(1)
 }
 
+fn is_point_over_visible_taskbar(
+    x: i32,
+    y: i32,
+    targets: &[TaskbarHitTarget],
+    autohide: bool,
+) -> bool {
+    for target in targets {
+        let hwnd = HWND(target.hwnd_raw as *mut core::ffi::c_void);
+        // SAFETY: Fast kernel read checking whether taskbar HWND is visible.
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            continue;
+        }
+        if autohide {
+            // Under Auto-Hide, read the live taskbar rect (only on WM_MOUSEWHEEL, never WM_MOUSEMOVE)
+            // so scrolling near the bottom edge of apps never gets swallowed while the taskbar is hidden.
+            let Some(live_rect) = query_rect(hwnd) else {
+                continue;
+            };
+            if is_taskbar_revealed(live_rect, target.monitor_rect) && live_rect.contains_point(x, y)
+            {
+                return true;
+            }
+        } else if target.cached_rect.contains_point(x, y) {
+            return true;
+        }
+    }
+    false
+}
+
+fn query_taskbar_autohide() -> bool {
+    let mut data = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Queries Windows Shell taskbar Auto-Hide flag via SHAppBarMessage(ABM_GETSTATE).
+    let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &raw mut data) };
+    (state & (ABS_AUTOHIDE as usize)) != 0
+}
+
 fn refresh_cached_rects() {
-    let mut rects = Vec::new();
+    let autohide = query_taskbar_autohide();
+    hook_shared()
+        .autohide_enabled
+        .store(autohide, Ordering::Release);
+
+    let mut targets = Vec::new();
     let primary_cls = wide_null("Shell_TrayWnd");
     // SAFETY: Queries primary taskbar HWND.
     if let Ok(primary) = unsafe { FindWindowW(PCWSTR(primary_cls.as_ptr()), PCWSTR::null()) }
-        && let Some(r) = query_rect(primary)
+        && let Some(target) = build_hit_target(primary)
     {
-        rects.push(r);
+        targets.push(target);
     }
 
     let secondary_cls = wide_null("Shell_SecondaryTrayWnd");
@@ -445,8 +502,8 @@ fn refresh_cached_rects() {
             unsafe { FindWindowExW(None, prev, PCWSTR(secondary_cls.as_ptr()), PCWSTR::null()) };
         match found {
             Ok(hwnd) if !hwnd.0.is_null() => {
-                if let Some(r) = query_rect(hwnd) {
-                    rects.push(r);
+                if let Some(target) = build_hit_target(hwnd) {
+                    targets.push(target);
                 }
                 prev = Some(hwnd);
             }
@@ -455,13 +512,38 @@ fn refresh_cached_rects() {
     }
 
     info!(
-        count = rects.len(),
-        rects = ?rects,
+        count = targets.len(),
+        autohide,
+        rects = ?targets.iter().map(|t| t.cached_rect).collect::<Vec<_>>(),
         "refreshed cached physical taskbar RECTs"
     );
-    if let Ok(mut guard) = hook_shared().taskbar_rects.write() {
-        *guard = rects;
+    if let Ok(mut guard) = hook_shared().taskbar_targets.write() {
+        *guard = targets;
     }
+}
+
+fn build_hit_target(hwnd: HWND) -> Option<TaskbarHitTarget> {
+    let cached_rect = query_rect(hwnd)?;
+    // SAFETY: MonitorFromWindow returns the nearest HMONITOR for `hwnd`.
+    let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info.cbSize` is initialized to exact MONITORINFO size.
+    let monitor_rect =
+        if !hmon.0.is_null() && unsafe { GetMonitorInfoW(hmon, &raw mut info) }.as_bool() {
+            let m = info.rcMonitor;
+            Rect::new(m.left, m.top, m.right, m.bottom)
+        } else {
+            cached_rect
+        };
+
+    Some(TaskbarHitTarget {
+        hwnd_raw: hwnd.0 as usize,
+        cached_rect,
+        monitor_rect,
+    })
 }
 
 fn query_rect(hwnd: HWND) -> Option<Rect> {
