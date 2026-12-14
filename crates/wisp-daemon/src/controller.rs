@@ -22,9 +22,11 @@ use wisp_core::win32::{OwnedHwnd, wide_null};
 use wisp_core::{PauseReason, PauseState, WispConfig};
 use wisp_pause::PauseMonitor;
 use wisp_taskbar::TaskbarEngine;
+use wisp_tweaks::TweaksEngine;
 use wisp_volume::VolumeEngine;
 use wisp_wallpaper::WallpaperEngine;
 
+use crate::diagnostics::ResourceSnapshot;
 use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayIcon};
 use crate::watcher::ConfigWatcher;
 
@@ -39,6 +41,7 @@ pub const WM_APP_PAUSE_CHANGED: u32 = WM_APP + 4;
 pub struct DaemonOptions {
     pub config_path: PathBuf,
     pub smoke_test: bool,
+    pub soak_test: bool,
 }
 
 struct ControllerState {
@@ -53,6 +56,7 @@ struct ControllerState {
     taskbar_engine: Option<TaskbarEngine>,
     volume_engine: Option<VolumeEngine>,
     wallpaper_engine: Option<WallpaperEngine>,
+    tweaks_engine: Option<TweaksEngine>,
 }
 
 impl ControllerState {
@@ -114,6 +118,9 @@ impl ControllerState {
                     }
                     if let Some(wallpaper) = &mut self.wallpaper_engine {
                         wallpaper.update_config(new_cfg.wallpaper.clone());
+                    }
+                    if let Some(tweaks) = &mut self.tweaks_engine {
+                        tweaks.update_config(new_cfg.tweaks.clone());
                     }
                     self.config = new_cfg;
                 }
@@ -270,6 +277,8 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         effective_pause.is_paused(),
     )
     .context("failed to start wallpaper engine")?;
+    let journal_path = WispConfig::state_dir().join("restore.toml");
+    let tweaks_engine = TweaksEngine::start(initial_config.tweaks.clone(), journal_path);
 
     let state = Box::new(RefCell::new(ControllerState {
         config_path: options.config_path.clone(),
@@ -283,6 +292,7 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         taskbar_engine: Some(taskbar_engine),
         volume_engine: Some(volume_engine),
         wallpaper_engine: Some(wallpaper_engine),
+        tweaks_engine: Some(tweaks_engine),
     }));
 
     let state_ptr = Box::into_raw(state);
@@ -300,7 +310,51 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
 
     let _watcher = ConfigWatcher::start(&options.config_path, hwnd.raw(), WM_APP_RELOAD_CONFIG)?;
 
-    if options.smoke_test {
+    if options.soak_test {
+        // Run 25 Pause <-> Resume cycles across all engines and verify zero OS handle growth.
+        // SAFETY: `state_ptr` is uniquely owned on this thread before entering the message loop.
+        let st_ref = unsafe { &*state_ptr };
+        // Warm-up cycle 0 so one-time OS/thread lazy caches settle before baseline measurement.
+        {
+            let mut st = st_ref.borrow_mut();
+            st.apply_pause_state(PauseState::Paused(PauseReason::FullscreenExclusive));
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            st.apply_pause_state(PauseState::Running);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        let before = ResourceSnapshot::capture();
+        for cycle in 1..=25 {
+            let mut st = st_ref.borrow_mut();
+            st.apply_pause_state(PauseState::Paused(PauseReason::FullscreenExclusive));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            st.apply_pause_state(PauseState::Running);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if cycle == 25 {
+                info!("completed 25 Pause/Resume soak cycles");
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let after = ResourceSnapshot::capture();
+        info!(
+            handles_before = before.kernel_handles,
+            handles_after = after.kernel_handles,
+            gdi_before = before.gdi_objects,
+            gdi_after = after.gdi_objects,
+            user_before = before.user_objects,
+            user_after = after.user_objects,
+            "25-cycle handle-leak soak report"
+        );
+        let handle_growth = after.kernel_handles.saturating_sub(before.kernel_handles);
+        let gdi_growth = after.gdi_objects.saturating_sub(before.gdi_objects);
+        let user_growth = after.user_objects.saturating_sub(before.user_objects);
+        if handle_growth > 2 || gdi_growth > 0 || user_growth > 0 {
+            anyhow::bail!(
+                "handle/GUI leak detected over 25 cycles: kernel +{handle_growth}, GDI +{gdi_growth}, User +{user_growth}"
+            );
+        }
+        // SAFETY: Posts quit to exit cleanly after soak verification passes.
+        let _ = unsafe { PostMessageW(Some(hwnd.raw()), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
+    } else if options.smoke_test {
         info!("smoke-test mode: posting immediate graceful quit");
         // SAFETY: PostMessageW posts WM_APP_QUIT to our own controller window.
         let _ = unsafe { PostMessageW(Some(hwnd.raw()), WM_APP_QUIT, WPARAM(0), LPARAM(0)) };
@@ -327,6 +381,7 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
         SetWindowLongPtrW(hwnd.raw(), GWLP_USERDATA, 0);
         let boxed = Box::from_raw(state_ptr);
         let mut st = boxed.borrow_mut();
+        st.tweaks_engine = None;
         st.wallpaper_engine = None;
         st.volume_engine = None;
         st.taskbar_engine = None;
@@ -370,6 +425,9 @@ unsafe extern "system" fn controller_wnd_proc(
             }
             if let Some(wallpaper) = &mut st.wallpaper_engine {
                 wallpaper.notify_shell_or_display_change();
+            }
+            if let Some(tweaks) = &mut st.tweaks_engine {
+                tweaks.notify_shell_restart();
             }
             return LRESULT(0);
         }

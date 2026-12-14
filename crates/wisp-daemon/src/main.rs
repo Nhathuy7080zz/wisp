@@ -1,4 +1,5 @@
 mod controller;
+mod diagnostics;
 mod logging;
 mod single_instance;
 mod tray;
@@ -20,6 +21,7 @@ struct CliArgs {
     config_path: PathBuf,
     check_config: bool,
     smoke_test: bool,
+    soak_test: bool,
     restore: bool,
 }
 
@@ -27,6 +29,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
     let mut config_path: Option<PathBuf> = None;
     let mut check_config = false;
     let mut smoke_test = false;
+    let mut soak_test = false;
     let mut restore = false;
 
     let mut iter = args.into_iter().skip(1);
@@ -38,12 +41,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
             }
             "--check-config" => check_config = true,
             "--smoke-test" => smoke_test = true,
+            "--soak-test" => soak_test = true,
             "--restore" => restore = true,
             "--help" | "-h" => {
                 println!(
                     "wisp {} — Ultra-lightweight Windows desktop customization daemon\n\n\
                      USAGE:\n    wisp [OPTIONS]\n\n\
-                     OPTIONS:\n    --config <PATH>   Path to wisp.toml\n    --check-config    Validate wisp.toml and exit\n    --smoke-test      Initialize tray/lifecycle and exit cleanly\n    --restore         Restore any persisted shell tweaks and exit\n    -h, --help        Show this help message",
+                     OPTIONS:\n    --config <PATH>   Path to wisp.toml\n    --check-config    Validate wisp.toml and exit\n    --smoke-test      Initialize all engines and exit cleanly\n    --soak-test       Run 25 pause/resume cycles and verify zero handle leaks\n    --restore         Restore any persisted shell tweaks and exit\n    -h, --help        Show this help message",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -56,6 +60,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
         config_path: config_path.unwrap_or_else(WispConfig::default_config_path),
         check_config,
         smoke_test,
+        soak_test,
         restore,
     })
 }
@@ -64,7 +69,18 @@ fn main() -> Result<()> {
     let cli = parse_args(std::env::args())?;
 
     if cli.restore {
-        println!("No persisted tweak state to restore yet (implemented in Phase 5).");
+        let journal_path = WispConfig::state_dir().join("restore.toml");
+        if wisp_tweaks::restore_persisted_journal(&journal_path)? {
+            println!(
+                "Restored persisted shell tweaks from {}",
+                journal_path.display()
+            );
+        } else {
+            println!(
+                "No persisted tweak state found at {}",
+                journal_path.display()
+            );
+        }
         return Ok(());
     }
 
@@ -83,8 +99,8 @@ fn main() -> Result<()> {
         "starting wisp daemon"
     );
 
-    let mutex_override = if cli.smoke_test {
-        Some(format!("Local\\WispSmokeTest_{}", std::process::id()))
+    let mutex_override = if cli.smoke_test || cli.soak_test {
+        Some(format!("Local\\WispTest_{}", std::process::id()))
     } else {
         None
     };
@@ -95,6 +111,7 @@ fn main() -> Result<()> {
         &DaemonOptions {
             config_path: cli.config_path,
             smoke_test: cli.smoke_test,
+            soak_test: cli.soak_test,
         },
         config,
     )

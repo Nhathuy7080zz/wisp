@@ -679,6 +679,7 @@ dependencies = [
  "wisp-core",
  "wisp-pause",
  "wisp-taskbar",
+ "wisp-tweaks",
  "wisp-volume",
  "wisp-wallpaper",
 ]
@@ -706,6 +707,14 @@ dependencies = [
 [[package]]
 name = "wisp-tweaks"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror",
+ "toml",
+ "tracing",
+ "windows",
+ "wisp-core",
+]
 
 [[package]]
 name = "wisp-ui"

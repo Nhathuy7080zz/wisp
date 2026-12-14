@@ -18,6 +18,7 @@ tracing-subscriber.workspace = true
 wisp-core = { workspace = true, features = ["win32"] }
 wisp-pause.workspace = true
 wisp-taskbar.workspace = true
+wisp-tweaks.workspace = true
 wisp-volume.workspace = true
 wisp-wallpaper.workspace = true
 windows = { workspace = true, features = [
