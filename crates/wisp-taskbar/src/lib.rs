@@ -4,6 +4,7 @@ pub mod composition;
 pub mod engine;
 pub mod error;
 pub mod resolver;
+pub mod tap_host;
 
 pub use engine::TaskbarEngine;
 pub use error::TaskbarError;

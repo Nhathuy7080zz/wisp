@@ -14,8 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
     GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP, WM_WTSSESSION_CHANGE,
-    WNDCLASSW, WS_OVERLAPPED,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 use wisp_core::win32::{OwnedHwnd, wide_null};
@@ -480,8 +480,8 @@ unsafe extern "system" fn controller_wnd_proc(
                 }
                 return LRESULT(0);
             }
-            WM_DISPLAYCHANGE => {
-                info!("WM_DISPLAYCHANGE received; display topology updated");
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                info!(msg, "display/DPI topology updated; refreshing engines");
                 let mut st = cell.borrow_mut();
                 if let Some(monitor) = &st.pause_monitor {
                     monitor.trigger_reconcile();

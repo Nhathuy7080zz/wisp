@@ -13,7 +13,8 @@ use crate::logic::apply_volume_steps;
 
 #[derive(Debug, Clone)]
 pub enum VolumeCommand {
-    AdjustSteps(i32),
+    AdjustSteps { steps: i32, pt_x: i32, pt_y: i32 },
+    WheelMiss { pt_x: i32, pt_y: i32, delta: i16 },
     UpdateConfig(VolumeConfig),
     Shutdown,
 }
@@ -75,13 +76,23 @@ fn run_audio_worker(mut config: VolumeConfig, rx: &Receiver<VolumeCommand>) {
             VolumeCommand::UpdateConfig(new_cfg) => {
                 config = new_cfg;
             }
-            VolumeCommand::AdjustSteps(steps) => {
+            VolumeCommand::AdjustSteps { steps, pt_x, pt_y } => {
                 if steps == 0 || !config.enabled {
                     continue;
                 }
+                debug!(
+                    pt_x,
+                    pt_y, steps, "taskbar wheel hit matched; applying Core Audio step"
+                );
                 if !adjust_with_retry(&mut endpoint, steps, &config) {
                     warn!("Core Audio volume adjustment failed (no default render endpoint?)");
                 }
+            }
+            VolumeCommand::WheelMiss { pt_x, pt_y, delta } => {
+                debug!(
+                    pt_x,
+                    pt_y, delta, "wheel event outside cached taskbar RECTs (passed through)"
+                );
             }
         }
     }

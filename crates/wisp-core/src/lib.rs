@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod geometry;
 pub mod state;
+pub mod tap_ipc;
 
 #[cfg(all(windows, feature = "win32"))]
 pub mod win32;

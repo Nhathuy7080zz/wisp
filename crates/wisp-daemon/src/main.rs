@@ -66,6 +66,9 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
 }
 
 fn main() -> Result<()> {
+    // Enable PerMonitorV2 DPI awareness before creating windows or reading GetWindowRect
+    // so cached taskbar RECTs match physical MSLLHOOKSTRUCT.pt coordinates at all DPI scales.
+    let dpi_v2_ok = wisp_core::win32::enable_per_monitor_dpi_awareness();
     let cli = parse_args(std::env::args())?;
 
     if cli.restore {
@@ -95,6 +98,7 @@ fn main() -> Result<()> {
     logging::init_logging(&config.general.log_level);
     info!(
         version = env!("CARGO_PKG_VERSION"),
+        dpi_per_monitor_v2 = dpi_v2_ok,
         config = %cli.config_path.display(),
         "starting wisp daemon"
     );

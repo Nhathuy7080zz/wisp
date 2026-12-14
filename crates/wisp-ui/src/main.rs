@@ -160,6 +160,7 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
 }
 
 fn main() -> Result<()> {
+    let _ = wisp_core::win32::enable_per_monitor_dpi_awareness();
     let cli = parse_args(std::env::args())?;
     let config = WispConfig::load_or_default(&cli.config_path)
         .with_context(|| format!("failed to load '{}'", cli.config_path.display()))?;

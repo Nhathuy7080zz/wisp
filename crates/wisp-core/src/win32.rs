@@ -1,9 +1,21 @@
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{COINIT, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, UnhookWinEvent};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, HHOOK, HICON, HMENU, UnhookWindowsHookEx,
 };
+
+/// Enables `PerMonitorV2` DPI awareness for the calling process.
+/// Must be invoked at the very start of `main()` before creating any window or querying `GetWindowRect`
+/// so Win32 window rects match physical `MSLLHOOKSTRUCT.pt` screen coordinates at all DPI scales.
+#[must_use]
+pub fn enable_per_monitor_dpi_awareness() -> bool {
+    // SAFETY: Process-wide DPI awareness context setting; safe to call once at process startup.
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.is_ok()
+}
 
 /// Encodes a Rust `&str` into a NUL-terminated UTF-16 buffer for Win32 `W` APIs.
 #[must_use]

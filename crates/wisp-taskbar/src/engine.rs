@@ -31,8 +31,10 @@ use wisp_core::win32::{OwnedHandle, OwnedHwnd, WinEventHookGuard, wide_null};
 use crate::composition::{apply_accent, restore_taskbar};
 use crate::error::TaskbarError;
 use crate::resolver::{
-    MonitorWindowSummary, ResolvedAccent, ShellOverlayState, resolve_accent, resolve_taskbar_state,
+    AccentPolicyKind, MonitorWindowSummary, ResolvedAccent, ShellOverlayState, resolve_accent,
+    resolve_taskbar_state,
 };
+use crate::tap_host::TapHost;
 
 const ENGINE_WINDOW_CLASS: &str = "WispTaskbarEngineWindow";
 const WM_APP_UPDATE_CONFIG: u32 = WM_APP + 20;
@@ -49,6 +51,7 @@ struct EngineContext {
     config: TaskbarConfig,
     pending_config: Arc<Mutex<Option<TaskbarConfig>>>,
     taskbars: Vec<TaskbarInstance>,
+    tap_host: Option<TapHost>,
 }
 
 impl EngineContext {
@@ -71,6 +74,9 @@ impl EngineContext {
     }
 
     fn restore_all(&mut self) {
+        if let Some(tap) = &mut self.tap_host {
+            tap.set_xaml_suppression(false, false);
+        }
         for tb in &mut self.taskbars {
             restore_taskbar(tb.hwnd);
             tb.last_applied = None;
@@ -86,8 +92,15 @@ impl EngineContext {
             return;
         }
 
+        if let (Some(tap), Some(primary)) = (&mut self.tap_host, self.taskbars.first()) {
+            tap.ensure_attached(primary.hwnd);
+        }
+
         let overlay = query_shell_overlay_state();
         let monitor_summaries = collect_monitor_window_summaries();
+
+        let mut any_custom_backdrop = false;
+        let mut any_hide_border = false;
 
         for tb in &mut self.taskbars {
             let summary = monitor_summaries
@@ -96,9 +109,19 @@ impl EngineContext {
                 .unwrap_or_default();
             let state = resolve_taskbar_state(summary, overlay);
             let accent = resolve_accent(&self.config, state);
+            if accent.accent_state != AccentPolicyKind::Disabled {
+                any_custom_backdrop = true;
+            }
+            if accent.hide_border {
+                any_hide_border = true;
+            }
             if (force || tb.last_applied != Some(accent)) && apply_accent(tb.hwnd, accent) {
                 tb.last_applied = Some(accent);
             }
+        }
+
+        if let Some(tap) = &mut self.tap_host {
+            tap.set_xaml_suppression(any_custom_backdrop, any_hide_border);
         }
     }
 }
@@ -233,6 +256,7 @@ fn run_engine_thread(
         config,
         pending_config,
         taskbars: Vec::new(),
+        tap_host: TapHost::create(),
     };
     ctx.reconcile(true);
 
@@ -360,6 +384,9 @@ unsafe extern "system" fn engine_wnd_proc(
                 if let Ok(mut borrow) = slot.try_borrow_mut()
                     && let Some(ctx) = borrow.as_mut()
                 {
+                    if let Some(tap) = &mut ctx.tap_host {
+                        tap.reset_attachment();
+                    }
                     ctx.reconcile(true);
                 }
             });

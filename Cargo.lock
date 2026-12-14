@@ -695,6 +695,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "wisp-tap"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "wisp-core",
+]
+
+[[package]]
 name = "wisp-taskbar"
 version = "0.1.0"
 dependencies = [

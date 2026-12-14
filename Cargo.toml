@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/wisp-core",
     "crates/wisp-pause",
+    "crates/wisp-tap",
     "crates/wisp-taskbar",
     "crates/wisp-volume",
     "crates/wisp-wallpaper",

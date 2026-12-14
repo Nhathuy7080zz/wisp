@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::Sender;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -155,6 +155,7 @@ impl Drop for VolumeEngine {
 }
 
 struct HookThreadState {
+    hinstance: windows::Win32::Foundation::HINSTANCE,
     config: VolumeConfig,
     paused: bool,
     pending_config: Arc<Mutex<Option<VolumeConfig>>>,
@@ -168,15 +169,22 @@ impl HookThreadState {
         if should_hook {
             if self.hook.is_none() {
                 refresh_cached_rects();
-                // SAFETY: Installs WH_MOUSE_LL on this dedicated GetMessageW thread; unhooked on the same thread.
-                let installed =
-                    unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) };
+                // SAFETY: Installs WH_MOUSE_LL on this dedicated OS GetMessageW thread with explicit HINSTANCE;
+                // unhooked on this exact same thread on pause/disable/exit.
+                let installed = unsafe {
+                    SetWindowsHookExW(
+                        WH_MOUSE_LL,
+                        Some(low_level_mouse_proc),
+                        Some(self.hinstance),
+                        0,
+                    )
+                };
                 match installed {
                     Ok(raw) => {
                         if let Some(guard) = WindowsHookGuard::new(raw) {
                             self.hook = Some(guard);
                             self.hook_installed.store(true, Ordering::Release);
-                            debug!("installed WH_MOUSE_LL for taskbar volume scroll");
+                            info!("installed WH_MOUSE_LL on dedicated OS message loop");
                         }
                     }
                     Err(err) => {
@@ -193,7 +201,7 @@ impl HookThreadState {
             if self.hook.take().is_some() {
                 self.hook_installed.store(false, Ordering::Release);
                 hook_shared().wheel_remainder.store(0, Ordering::Relaxed);
-                debug!("unhooked WH_MOUSE_LL (paused or disabled)");
+                info!("unhooked WH_MOUSE_LL (paused or disabled)");
             }
         }
     }
@@ -261,6 +269,7 @@ fn run_hook_thread(
     refresh_cached_rects();
 
     let mut state = HookThreadState {
+        hinstance: hinstance.into(),
         config,
         paused: initially_paused,
         pending_config,
@@ -377,13 +386,23 @@ unsafe extern "system" fn low_level_mouse_proc(
         .try_read()
         .is_ok_and(|rects| is_point_over_any_rect(info.pt.x, info.pt.y, &rects));
 
+    // High word of mouseData is a signed 16-bit wheel delta.
+    let delta = ((info.mouseData >> 16) as u16) as i16;
     if !over_taskbar {
+        if tracing::enabled!(tracing::Level::DEBUG)
+            && let Ok(guard) = shared.audio_tx.try_read()
+            && let Some(tx) = guard.as_ref()
+        {
+            let _ = tx.try_send(VolumeCommand::WheelMiss {
+                pt_x: info.pt.x,
+                pt_y: info.pt.y,
+                delta,
+            });
+        }
         // SAFETY: Cursor is outside all taskbars; do not interfere with any application window.
         return unsafe { CallNextHookEx(None, n_code, w_param, l_param) };
     }
 
-    // High word of mouseData is a signed 16-bit wheel delta.
-    let delta = ((info.mouseData >> 16) as u16) as i16;
     let total = shared
         .wheel_remainder
         .fetch_add(i32::from(delta), Ordering::Relaxed)
@@ -396,7 +415,11 @@ unsafe extern "system" fn low_level_mouse_proc(
         if let Ok(guard) = shared.audio_tx.try_read()
             && let Some(tx) = guard.as_ref()
         {
-            let _ = tx.try_send(VolumeCommand::AdjustSteps(steps));
+            let _ = tx.try_send(VolumeCommand::AdjustSteps {
+                steps,
+                pt_x: info.pt.x,
+                pt_y: info.pt.y,
+            });
         }
     }
 
@@ -431,7 +454,11 @@ fn refresh_cached_rects() {
         }
     }
 
-    debug!(count = rects.len(), "refreshed cached taskbar RECTs");
+    info!(
+        count = rects.len(),
+        rects = ?rects,
+        "refreshed cached physical taskbar RECTs"
+    );
     if let Ok(mut guard) = hook_shared().taskbar_rects.write() {
         *guard = rects;
     }
