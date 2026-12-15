@@ -100,6 +100,7 @@ After 25 pause/resume cycles, kernel, GDI and USER handle counts are where they 
 
 - Decode cost depends on the video. A 4K file costs about three times as much as a 1080p one, and a very short clip with a single keyframe makes the decoder's load climb and fall once per loop. wisp won't lower the resolution or frame rate to hide this, so use a 1080p or 30 fps file if you want the lightest load.
 - In dock mode with Blur, Acrylic, Opaque or a tinted Clear style, Windows paints the backdrop across the whole taskbar area, so the gap between the icons and the tray stays tinted. The default style and an untinted Clear style leave a clean gap.
+- After you update wisp, the taskbar may keep its own background until Explorer restarts, for example the next time you sign in. Explorer keeps the previous version's `wisp_tap.dll` loaded, and loading a second one into the same Explorer can crash it, so wisp waits.
 
 ## How it works
 

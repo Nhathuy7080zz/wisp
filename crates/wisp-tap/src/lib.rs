@@ -10,6 +10,10 @@
 //!   styles so Win32 `SetWindowCompositionAttribute` shines through cleanly.
 //! - Restores stock XAML properties (`ClearProperty`) immediately when `Normal`/disabled is chosen,
 //!   when `wisp.exe` exits, OR if `wisp.exe` terminates unexpectedly (monitored via `OpenProcess` handle).
+//! - Stays loaded and advised for the life of `explorer.exe` (`InitializeXamlDiagnosticsEx` pins the
+//!   DLL anyway) and serves the next `wisp.exe` run through the same shared memory, so XAML
+//!   diagnostics is initialized only once per explorer. Initializing it again in an explorer that
+//!   already hosts a TAP can crash explorer (`Windows.UI.Xaml.dll`, stowed exception 0xC000027B).
 
 pub mod xamlom;
 
@@ -23,19 +27,21 @@ use std::time::Duration;
 
 use windows::System::{DispatcherQueue, DispatcherQueueHandler};
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, HANDLE, S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, E_NOINTERFACE, E_POINTER, ERROR_ALREADY_EXISTS, ERROR_NOT_FOUND,
+    GetLastError, HANDLE, S_FALSE, S_OK, WAIT_FAILED, WAIT_OBJECT_0,
 };
 use windows::Win32::System::Memory::{
     FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, OpenFileMappingW,
     UnmapViewOfFile,
 };
 use windows::Win32::System::Threading::{
-    INFINITE, OpenEventW, OpenProcess, SYNCHRONIZATION_ACCESS_RIGHTS, WaitForMultipleObjects,
+    CreateEventW, GetCurrentProcessId, INFINITE, OpenEventW, OpenProcess,
+    SYNCHRONIZATION_ACCESS_RIGHTS, WaitForMultipleObjects,
 };
 use windows::core::{GUID, HRESULT, IUnknown, Interface, PCWSTR};
 use wisp_core::tap_ipc::{
     TAP_CLSID_DATA1, TAP_CLSID_DATA2, TAP_CLSID_DATA3, TAP_CLSID_DATA4, TAP_MAGIC, TAP_SHM_NAME,
-    TAP_SIGNAL_EVENT_NAME, TAP_VERSION, TapControlBlock,
+    TAP_SIGNAL_EVENT_NAME, TAP_VERSION, TapControlBlock, tap_alive_event_name,
 };
 use wisp_core::win32::{OwnedHandle, wide_null};
 
@@ -171,6 +177,8 @@ struct TrackedElement {
     handle: InstanceHandle,
     opacity_prop_index: u32,
     kind: TargetKind,
+    /// XAML accepted our `Opacity = 0` for this element.
+    hidden: bool,
 }
 
 struct TapSharedState {
@@ -185,6 +193,8 @@ struct TapSharedState {
     /// on that thread (it returns `E_FAIL` from the watcher thread), so every write after the
     /// initial tree replay is queued here.
     ui_dispatcher: Option<DispatcherQueue>,
+    /// Held while this TAP serves the explorer, so `wisp.exe` can tell it is already loaded.
+    alive: Option<OwnedHandle>,
 }
 
 impl TapSharedState {
@@ -197,6 +207,7 @@ impl TapSharedState {
             tracked: Vec::new(),
             watcher: None,
             ui_dispatcher: None,
+            alive: None,
         }
     }
 
@@ -220,11 +231,21 @@ impl TapSharedState {
             return Some(h);
         }
         let vts = self.vts.as_ref()?;
-        if let Ok(h) = vts.create_instance("Double", "0") {
-            self.zero_double_handle = Some(h);
-            Some(h)
-        } else {
-            None
+        match vts.create_instance("Double", "0") {
+            Ok(h) => {
+                self.zero_double_handle = Some(h);
+                Some(h)
+            }
+            Err(hr) => {
+                self.record_error(hr);
+                None
+            }
+        }
+    }
+
+    fn record_error(&self, hr: HRESULT) {
+        if let Some(c) = &self.control {
+            c.block().last_error.store(hr.0 as u32, Ordering::Release);
         }
     }
 
@@ -242,45 +263,88 @@ impl TapSharedState {
         })
     }
 
-    fn sync_active_count(&self) {
+    /// Publishes how many elements are tracked and hidden, for `wisp.exe` and diagnostics.
+    fn sync_counters(&self) {
         if let Some(c) = &self.control {
-            c.block()
-                .active_elements
+            let blk = c.block();
+            blk.active_elements
                 .store(self.tracked.len() as u32, Ordering::Release);
+            let hidden = self.tracked.iter().filter(|e| e.hidden).count();
+            blk.hidden_elements.store(hidden as u32, Ordering::Release);
         }
     }
 
-    fn apply_element(&mut self, elem: TrackedElement, hide_fill: bool, hide_stroke: bool) {
+    fn current_generation(&self) -> u32 {
+        self.control
+            .as_ref()
+            .map_or(0, |c| c.block().generation.load(Ordering::Acquire))
+    }
+
+    fn store_applied_generation(&self, generation: u32) {
+        if let Some(c) = &self.control {
+            c.block()
+                .applied_generation
+                .store(generation, Ordering::Release);
+        }
+    }
+
+    /// Applies the wanted opacity to one element; returns whether it is now hidden.
+    fn apply_element(&mut self, elem: TrackedElement, hide_fill: bool, hide_stroke: bool) -> bool {
         let should_hide = match elem.kind {
             TargetKind::Fill => hide_fill,
             TargetKind::Stroke => hide_stroke,
         };
         if should_hide {
-            if let Some(zero) = self.ensure_zero_handle()
-                && let Some(vts) = self.vts.as_ref()
-            {
-                let _ = vts.set_property(elem.handle, zero, elem.opacity_prop_index);
+            // The cached `Double 0` handle stops resolving (ERROR_NOT_FOUND) once the elements
+            // that used it were restored, e.g. by the previous wisp run: create a fresh value and
+            // try once more.
+            for attempt in 0..2 {
+                let Some(zero) = self.ensure_zero_handle() else {
+                    return false;
+                };
+                let Some(vts) = self.vts.as_ref() else {
+                    return false;
+                };
+                let hr = vts.set_property(elem.handle, zero, elem.opacity_prop_index);
+                if hr.is_ok() {
+                    return true;
+                }
+                if attempt == 0 && hr == ERROR_NOT_FOUND.to_hresult() {
+                    self.zero_double_handle = None;
+                    continue;
+                }
+                self.record_error(hr);
+                return false;
             }
         } else if let Some(vts) = self.vts.as_ref() {
             let _ = vts.clear_property(elem.handle, elem.opacity_prop_index);
         }
+        false
     }
 
     fn apply_all(&mut self) {
+        let generation = self.current_generation();
         let (hide_fill, hide_stroke) = self.desired_flags();
-        let elems = self.tracked.clone();
-        for elem in elems {
-            self.apply_element(elem, hide_fill, hide_stroke);
+        for i in 0..self.tracked.len() {
+            let elem = self.tracked[i];
+            self.tracked[i].hidden = self.apply_element(elem, hide_fill, hide_stroke);
         }
+        self.sync_counters();
+        self.store_applied_generation(generation);
     }
 
     fn restore_all(&mut self) {
-        let elems = self.tracked.clone();
+        let generation = self.current_generation();
         if let Some(vts) = self.vts.as_ref() {
-            for elem in elems {
+            for elem in &self.tracked {
                 let _ = vts.clear_property(elem.handle, elem.opacity_prop_index);
             }
         }
+        for elem in &mut self.tracked {
+            elem.hidden = false;
+        }
+        self.sync_counters();
+        self.store_applied_generation(generation);
     }
 }
 
@@ -488,7 +552,8 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
                 }
                 st.vts = None;
                 st.tracked.clear();
-                st.sync_active_count();
+                st.sync_counters();
+                st.alive = None;
             }
             if let Ok(mut slot) = obj_ref.site_raw.lock() {
                 *slot = None;
@@ -507,14 +572,17 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
             return E_NOINTERFACE;
         };
 
+        // One TAP per explorer: if another instance (this module or an older staged copy of the
+        // same protocol version) already serves this explorer, stay inert and leave it in charge.
+        let Some(alive) = claim_alive_event() else {
+            return S_OK;
+        };
+
         if let Ok(mut slot) = obj_ref.site_raw.lock() {
             *slot = Some(site_unk);
         }
 
         let control = MappedTapControl::open();
-        let daemon_pid = control
-            .as_ref()
-            .map_or(0, |c| c.block().daemon_pid.load(Ordering::Acquire));
 
         let advise_vts = vts.clone();
         if let Ok(mut st) = obj_ref.state.lock() {
@@ -528,11 +596,13 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         if hr.is_err() {
             return hr;
         }
+        if let Ok(mut st) = obj_ref.state.lock() {
+            st.alive = Some(alive);
+        }
 
-        // Spawn 0%-idle-CPU watcher thread monitoring signal event & daemon process exit.
+        // Spawn 0%-idle-CPU watcher thread monitoring the signal event & daemon process exit.
         let state_arc = Arc::clone(&obj_ref.state);
-        let cb_raw_usize = cb_ptr as usize;
-        // Retain a COM ref for the watcher thread so `TapComObject` cannot be freed mid-unadvise.
+        // Retain a COM ref for the watcher thread, which runs for the life of explorer.
         // SAFETY: Balanced with `TapComObject::release_impl` at watcher thread exit.
         unsafe { TapComObject::add_ref_impl(obj) };
         let obj_raw_usize = obj as usize;
@@ -540,7 +610,7 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         let watcher = thread::Builder::new()
             .name("wisp-tap-sync".to_string())
             .spawn(move || {
-                run_tap_watcher(&state_arc, daemon_pid, cb_raw_usize);
+                run_tap_watcher(&state_arc);
                 // SAFETY: Releases the COM reference retained for this watcher thread.
                 unsafe {
                     TapComObject::release_impl(obj_raw_usize as *mut TapComObject);
@@ -623,15 +693,16 @@ unsafe extern "system" fn tap_on_visual_tree_change(
                         .as_ref()
                         .and_then(|vts| vts.get_property_index(element.handle, &opacity_wide).ok());
                     if let Some(opacity_prop_index) = prop_idx {
-                        let tracked = TrackedElement {
+                        let mut tracked = TrackedElement {
                             handle: element.handle,
                             opacity_prop_index,
                             kind,
+                            hidden: false,
                         };
-                        st.tracked.push(tracked);
-                        st.sync_active_count();
                         let (hide_fill, hide_stroke) = st.desired_flags();
-                        st.apply_element(tracked, hide_fill, hide_stroke);
+                        tracked.hidden = st.apply_element(tracked, hide_fill, hide_stroke);
+                        st.tracked.push(tracked);
+                        st.sync_counters();
                     }
                 }
             }
@@ -640,7 +711,7 @@ unsafe extern "system" fn tap_on_visual_tree_change(
                 let prev_len = st.tracked.len();
                 st.tracked.retain(|e| e.handle != element.handle);
                 if st.tracked.len() != prev_len {
-                    st.sync_active_count();
+                    st.sync_counters();
                 }
             }
         }
@@ -658,9 +729,42 @@ unsafe extern "system" fn tap_on_element_state_changed(
     S_OK
 }
 
-fn run_tap_watcher(state: &Arc<Mutex<TapSharedState>>, daemon_pid: u32, cb_raw_usize: usize) {
+/// Creates this explorer's alive event. Returns `None` when it already exists, meaning another
+/// TAP instance already serves this explorer.
+fn claim_alive_event() -> Option<OwnedHandle> {
+    // SAFETY: GetCurrentProcessId has no preconditions; this code runs inside explorer.exe.
+    let name = wide_null(&tap_alive_event_name(unsafe { GetCurrentProcessId() }));
+    // SAFETY: Creates (or opens) a named manual-reset event in this session; `name` is NUL-terminated.
+    let raw = unsafe { CreateEventW(None, true, false, PCWSTR(name.as_ptr())) }.ok()?;
+    // SAFETY: Read right after CreateEventW, which reports an existing event this way.
+    let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let handle = OwnedHandle::new(raw)?;
+    (!already_exists).then_some(handle)
+}
+
+fn open_daemon_process(pid: u32) -> Option<OwnedHandle> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Opens the daemon process with SYNCHRONIZE only, to notice when it exits or crashes.
+    unsafe {
+        OpenProcess(
+            windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }
+    .ok()
+    .and_then(OwnedHandle::new)
+}
+
+/// Follows whichever `wisp.exe` currently owns the control block, for the life of explorer.
+/// When that wisp exits (or crashes) the taskbar gets its stock look back and the TAP keeps
+/// watching, so the next wisp run is served without initializing XAML diagnostics again.
+fn run_tap_watcher(state: &Arc<Mutex<TapSharedState>>) {
     let event_name = wide_null(TAP_SIGNAL_EVENT_NAME);
-    // SAFETY: Opens existing named signal event created by `wisp.exe`.
+    // SAFETY: Opens existing named signal event created by `wisp.exe`. Holding it keeps the event
+    // alive, so the next wisp run opens this same event.
     let signal_event = unsafe {
         OpenEventW(
             SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), // SYNCHRONIZE
@@ -670,27 +774,25 @@ fn run_tap_watcher(state: &Arc<Mutex<TapSharedState>>, daemon_pid: u32, cb_raw_u
     }
     .ok()
     .and_then(OwnedHandle::new);
-
-    let daemon_proc = if daemon_pid != 0 {
-        // SAFETY: Opens daemon process with SYNCHRONIZE right only to detect exit/crash cleanly.
-        unsafe {
-            OpenProcess(
-                windows::Win32::System::Threading::PROCESS_SYNCHRONIZE,
-                false,
-                daemon_pid,
-            )
-        }
-        .ok()
-        .and_then(OwnedHandle::new)
-    } else {
-        None
-    };
-
     let Some(sig) = signal_event else {
         return;
     };
 
+    let mut followed_pid = 0u32;
+    let mut daemon_proc: Option<OwnedHandle> = None;
     loop {
+        let daemon_pid = state.lock().map_or(0, |st| {
+            st.control
+                .as_ref()
+                .map_or(0, |c| c.block().daemon_pid.load(Ordering::Acquire))
+        });
+        // A dead daemon keeps its PID in the block until the next wisp run writes its own, so
+        // only open a PID once; that also never waits on an unrelated process that reused it.
+        if daemon_pid != followed_pid {
+            followed_pid = daemon_pid;
+            daemon_proc = open_daemon_process(daemon_pid);
+        }
+
         let mut wait_handles: [HANDLE; 2] = [sig.raw(), HANDLE::default()];
         let count = if let Some(proc_h) = &daemon_proc {
             wait_handles[1] = proc_h.raw();
@@ -698,46 +800,35 @@ fn run_tap_watcher(state: &Arc<Mutex<TapSharedState>>, daemon_pid: u32, cb_raw_u
         } else {
             1
         };
-
         // SAFETY: Blocks with 0% CPU until `wisp.exe` signals a state change or exits.
         let wait_res = unsafe { WaitForMultipleObjects(&wait_handles[..count], false, INFINITE) };
-        let daemon_exited = count == 2 && wait_res.0 == 1;
-
-        let (shutdown, dispatcher) = {
-            let Ok(st) = state.lock() else {
-                break;
-            };
-            let shutdown = daemon_exited
-                || st
-                    .control
-                    .as_ref()
-                    .is_none_or(|c| c.block().shutdown_requested.load(Ordering::Acquire) != 0);
-            (shutdown, st.ui_dispatcher.clone())
-        };
-
-        if shutdown {
-            let teardown = move |st: &mut TapSharedState| {
-                st.restore_all();
-                if let Some(vts) = st.vts.take() {
-                    // SAFETY: `cb_raw_usize` is the callback advised in `SetSite`; XAML still holds
-                    // its reference to it, so the object is alive until this unadvise releases it.
-                    let _ = unsafe { vts.unadvise(cb_raw_usize as *mut c_void) };
-                }
-                st.tracked.clear();
-                st.sync_active_count();
-            };
-            // Wait (bounded) so the watcher's COM reference outlives the queued teardown.
-            let _ = run_on_ui_thread(
-                state,
-                dispatcher.as_ref(),
-                teardown,
-                Some(Duration::from_secs(2)),
-            );
+        if wait_res == WAIT_FAILED {
             break;
         }
+        if count == 2 && wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+            daemon_proc = None;
+        }
 
-        run_on_ui_thread(state, dispatcher.as_ref(), TapSharedState::apply_all, None);
+        let Ok(dispatcher) = state.lock().map(|st| st.ui_dispatcher.clone()) else {
+            break;
+        };
+        // Without a running daemon the taskbar keeps its stock look; `apply_all` itself honours
+        // the daemon's shutdown request and its Normal style.
+        let job: fn(&mut TapSharedState) = if daemon_proc.is_some() {
+            TapSharedState::apply_all
+        } else {
+            TapSharedState::restore_all
+        };
+        run_on_ui_thread(state, dispatcher.as_ref(), job, None);
     }
+
+    let dispatcher = state.lock().ok().and_then(|st| st.ui_dispatcher.clone());
+    run_on_ui_thread(
+        state,
+        dispatcher.as_ref(),
+        TapSharedState::restore_all,
+        Some(Duration::from_secs(2)),
+    );
 }
 
 /// Runs `job` against the shared state on the taskbar XAML thread, or inline when no dispatcher

@@ -528,7 +528,7 @@ unsafe extern "system" fn engine_wnd_proc(
                     && let Some(ctx) = borrow.as_mut()
                 {
                     if let Some(tap) = &mut ctx.tap_host {
-                        tap.reset_attachment();
+                        tap.forget_sent_flags();
                     }
                     ctx.reconcile(true);
                 }

@@ -100,6 +100,7 @@ Sau 25 vòng tạm dừng và tiếp tục, số handle kernel, GDI và USER v�
 
 - Chi phí giải mã phụ thuộc vào video. File 4K tốn khoảng gấp ba file 1080p, và một clip rất ngắn chỉ có một keyframe sẽ khiến tải của bộ giải mã tăng rồi giảm mỗi vòng lặp. wisp không hạ độ phân giải hay tốc độ khung hình để che chuyện này, nên nếu muốn nhẹ nhất, hãy dùng file 1080p hoặc 30 fps.
 - Ở chế độ dock với kiểu Làm mờ, Acrylic, Màu đặc hoặc Trong suốt có màu, Windows vẽ lớp nền lên toàn bộ vùng taskbar, nên khoảng trống giữa các icon và khay vẫn bị phủ màu. Kiểu Mặc định và kiểu Trong suốt không màu thì khoảng trống đó sạch.
+- Sau khi cập nhật wisp, taskbar có thể vẫn giữ nền gốc cho tới khi Explorer khởi động lại, ví dụ ở lần đăng nhập sau. Explorer vẫn giữ `wisp_tap.dll` của bản trước, và nạp thêm một bản nữa vào cùng Explorer có thể làm nó crash, nên wisp chờ.
 
 ## Cách hoạt động
 

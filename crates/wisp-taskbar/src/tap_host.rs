@@ -6,6 +6,9 @@ use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{
     ERROR_NOT_FOUND, FreeLibrary, HMODULE, HWND, INVALID_HANDLE_VALUE,
 };
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -13,12 +16,14 @@ use windows::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
     PAGE_READWRITE, UnmapViewOfFile,
 };
-use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, SetEvent};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, OpenEventW, SYNCHRONIZATION_ACCESS_RIGHTS, SetEvent,
+};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use windows::core::{GUID, HRESULT, PCSTR, PCWSTR};
 use wisp_core::tap_ipc::{
     TAP_CLSID_DATA1, TAP_CLSID_DATA2, TAP_CLSID_DATA3, TAP_CLSID_DATA4, TAP_MAGIC, TAP_SHM_NAME,
-    TAP_SIGNAL_EVENT_NAME, TAP_VERSION, TapControlBlock,
+    TAP_SIGNAL_EVENT_NAME, TAP_VERSION, TapControlBlock, tap_alive_event_name,
 };
 use wisp_core::win32::{OwnedHandle, wide_null};
 
@@ -115,6 +120,9 @@ impl TapHost {
             (*view).generation.store(0, Ordering::Release);
             (*view).active_elements.store(0, Ordering::Release);
             (*view).shutdown_requested.store(0, Ordering::Release);
+            (*view).applied_generation.store(0, Ordering::Release);
+            (*view).hidden_elements.store(0, Ordering::Release);
+            (*view).last_error.store(0, Ordering::Release);
         }
 
         Some(Self {
@@ -135,6 +143,32 @@ impl TapHost {
         // SAFETY: Queries the process ID owning `Shell_TrayWnd`.
         unsafe { GetWindowThreadProcessId(taskbar_hwnd, Some(&raw mut explorer_pid)) };
         if explorer_pid == 0 || self.attached_explorer_pid == Some(explorer_pid) {
+            return;
+        }
+
+        // A TAP left by an earlier wisp run is still loaded in this explorer and follows the
+        // shared control block. Initializing XAML diagnostics in that explorer again can crash
+        // it, so reuse the TAP instead.
+        if tap_is_alive(explorer_pid) {
+            self.attached_explorer_pid = Some(explorer_pid);
+            info!(
+                explorer_pid,
+                "reusing wisp_tap.dll already loaded in explorer"
+            );
+            self.signal();
+            return;
+        }
+
+        // A TAP of another wisp version is pinned in this explorer (for example right after an
+        // upgrade). Loading a second one would initialize XAML diagnostics there again, so leave
+        // the XAML background alone until explorer restarts.
+        if explorer_has_wisp_tap(explorer_pid) {
+            self.attached_explorer_pid = Some(explorer_pid);
+            warn!(
+                explorer_pid,
+                "explorer holds wisp_tap.dll from another wisp version; taskbar background \
+                 effects return after explorer restarts (sign out and back in)"
+            );
             return;
         }
 
@@ -191,9 +225,10 @@ impl TapHost {
         self.signal();
     }
 
-    /// Resets cached explorer PID after `TaskbarCreated` so we re-attach to the new `explorer.exe`.
-    pub fn reset_attachment(&mut self) {
-        self.attached_explorer_pid = None;
+    /// Makes the next `set_xaml_suppression` resend its flags after `TaskbarCreated` and similar
+    /// shell changes. The attached explorer PID is kept: a restarted explorer has a new PID that
+    /// `ensure_attached` picks up, and injecting twice into the same explorer can crash it.
+    pub fn forget_sent_flags(&mut self) {
         self.last_flags = None;
     }
 
@@ -230,6 +265,59 @@ impl Drop for TapHost {
             self.view = std::ptr::null_mut();
         }
     }
+}
+
+/// Whether a `wisp_tap.dll` of this protocol version is loaded and serving `explorer_pid`.
+fn tap_is_alive(explorer_pid: u32) -> bool {
+    let name = wide_null(&tap_alive_event_name(explorer_pid));
+    // SAFETY: Only probes for the named event the TAP holds; the handle is closed on drop.
+    unsafe {
+        OpenEventW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), // SYNCHRONIZE
+            false,
+            PCWSTR(name.as_ptr()),
+        )
+    }
+    .ok()
+    .and_then(OwnedHandle::new)
+    .is_some()
+}
+
+/// Whether any `wisp_tap*.dll` is loaded in `explorer_pid`.
+fn explorer_has_wisp_tap(explorer_pid: u32) -> bool {
+    // A module snapshot can fail transiently (ERROR_BAD_LENGTH) while explorer loads modules.
+    let snapshot = (0..3).find_map(|_| {
+        // SAFETY: Snapshots the module list of explorer, which runs as the same user; the handle
+        // is closed on drop.
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, explorer_pid) }
+            .ok()
+            .and_then(OwnedHandle::new)
+    });
+    let Some(snapshot) = snapshot else {
+        return false;
+    };
+    let mut entry = MODULEENTRY32W {
+        dwSize: size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `snapshot` is a live module snapshot and `entry.dwSize` is initialized.
+    let mut found = unsafe { Module32FirstW(snapshot.raw(), &raw mut entry) }.is_ok();
+    while found {
+        let len = entry
+            .szModule
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szModule.len());
+        if String::from_utf16_lossy(&entry.szModule[..len])
+            .to_ascii_lowercase()
+            .starts_with("wisp_tap")
+        {
+            return true;
+        }
+        // SAFETY: Same snapshot and entry as above.
+        found = unsafe { Module32NextW(snapshot.raw(), &raw mut entry) }.is_ok();
+    }
+    false
 }
 
 fn resolve_tap_dll_path() -> Option<PathBuf> {
