@@ -1,101 +1,110 @@
-# `wisp`
+# wisp
 
-> Ultra-lightweight Windows 10/11 desktop customization suite written in pure **Rust** (`windows-rs`).
+wisp is a small tray app for Windows 11. It plays a video as your wallpaper, restyles the taskbar, and lets you change the volume by scrolling over the taskbar. It is written in Rust on top of the Win32 APIs, so no browser engine runs in the background.
 
-`wisp` combines the best architectural ideas of [Lively Wallpaper](https://github.com/lively-community/lively), [TranslucentTB](https://github.com/translucenttb/translucenttb), and safe taskbar customizations inspired by [Windhawk](https://github.com/ramensoftware/windhawk) into a single, native, zero-bloat Rust workspace — **no Electron, no Chromium, no WebView2, no CPU software decoding, and no console window on release builds**.
+## Features
 
----
+- Video wallpapers, decoded on the GPU and drawn behind your desktop icons at the file's own resolution and frame rate. The audio track is never opened, so a wallpaper can't make a sound.
+- Automatic pause. When you start a fullscreen or borderless game, lock the PC or the display turns off, the wallpaper stops decoding and CPU and GPU use drop to zero until you're back. You can also pause whenever a window is maximized, or for specific apps.
+- A taskbar look for each situation: Clear, Blur, Acrylic, Opaque or the Windows default, set separately for the desktop, normal windows, maximized windows, Start, Search, Task View and battery saver. Taskbar auto-hide keeps working.
+- A rounded, floating taskbar with margins, a dock mode that shrinks it to its icons, and full width again while a window is maximized.
+- Scroll over the taskbar to change the volume. The mouse hook is removed while you play, so it can't add input lag.
+- Optional shell tweaks, all off by default: auto-hide the taskbar only while a window is maximized, hide it completely, move the icons to the left, or show seconds on the clock. wisp records what it changed and puts everything back when it exits.
+- English and Vietnamese. wisp follows your Windows display language, and you can pick one in Settings.
 
-## Key Capabilities
+## Install
 
-| Module (`crate`) | Responsibility | Core Win32 / COM Mechanism |
-|---|---|---|
-| **`wisp-daemon`** (`wisp.exe`) | Console-free (`windows_subsystem = "windows"`), `PerMonitorV2` DPI-aware single-instance tray daemon, hot-reload (`wisp.toml`), file logging (`%LOCALAPPDATA%\wisp\wisp.log`), shell lifecycle (`TaskbarCreated`, `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE`) | `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`, `Shell_NotifyIconW`, `notify` debounced watcher |
-| **`wisp-wallpaper`** | **Video-only 100% GPU zero-copy** live wallpaper supporting multi-monitor setups and both **Windows 11 24H2+ Raised Desktop** (`Progman` + `WS_EX_NOREDIRECTIONBITMAP` + `SHELLDLL_DefView`) & classic `WorkerW` | `IMFSourceReader` + `IMFDXGIDeviceManager` (DXVA `NV12`, shader-readable) → one NV12→BGRA pixel-shader pass with bilinear scaling (`VideoProcessorBlt` fallback) into a monitor-sized opaque BGRA8 `DXGI_SWAP_EFFECT_FLIP_DISCARD` swap chain on the adapter that drives the monitor → `DirectComposition` (one `Commit` at start) + `CreateWaitableTimerExW(HIGH_RESOLUTION)` PTS pacing |
-| **`wisp-taskbar` + `wisp-tap`** (`wisp_tap.dll`) | Event-driven taskbar appearance (`Clear`, `Blur`, `Acrylic`, `Opaque`, `Normal`) per monitor & window state (Desktop, Normal, Maximized, Start, Search, Task View, Battery Saver) with **0% idle CPU**, full **Windows 11 22H2/24H2+** XAML support, plus RoundedTB-style shapes (rounded corners, click-through margins, dock-style dynamic mode, fill on maximize) | Dedicated `SetWinEventHook` thread + `SetWindowCompositionAttribute` + `DWMWA_BORDER_COLOR` + `Windows.UI.Xaml.dll!InitializeXamlDiagnosticsEx` (`IVisualTreeService2` TAP clearing `BackgroundFill`/`BackgroundStroke` opacity with automatic restore on exit/crash) + `SetWindowRgn` round-rect regions sized from UI Automation button bounds |
-| **`wisp-volume`** | Taskbar scroll-to-volume with zero mouse-movement latency, exact `PerMonitorV2` physical pixel hit-testing, and automatic gaming unhook | Dedicated OS `GetMessageW` thread + ultra-thin `WH_MOUSE_LL` (immediately skips `WM_MOUSEMOVE`, reads cached physical taskbar `RECT`s, zero COM/I/O in hook) → async bounded channel → Core Audio worker (`IMMDeviceEnumerator` + `IAudioEndpointVolume`); calls `UnhookWindowsHookEx` when paused |
-| **`wisp-pause`** | Absolute auto-pause for Fullscreen Exclusive, Borderless Fullscreen, Lock Screen, Display Off, Battery Saver, and custom process rules | `SetWinEventHook` + `WTSRegisterSessionNotification` + `RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE)` + `SHQueryUserNotificationState` |
-| **`wisp-tweaks`** | Strictly opt-in safe shell tweaks (disabled by default): smart auto-hide (`SHAppBarMessage`), hide taskbar across all monitors, optional alignment (`TaskbarAl`) & clock seconds (`ShowSecondsInSystemClock`) | Documented Win32/Shell/HKCU APIs only, crash-safe `%LOCALAPPDATA%\wisp\restore.toml` journal + `wisp --restore` |
-| **`wisp-ui`** (`wisp-ui.exe`) | Console-free, `PerMonitorV2` DPI-aware on-demand separate-process native Win32 Settings UI | Pure Win32 controls (`windows-rs`), atomic `wisp.toml` save, frees **100% RAM** when closed |
-| **`wisp-core`** | Shared `wisp.toml` config schema/validator, `TapControlBlock` IPC layout, color/geometry math, and RAII Win32/COM handle guards | `serde`, `toml`, `thiserror`, feature-gated `win32` RAII wrappers |
+There are no prebuilt downloads yet, so you build it yourself. You need Windows 10 1903 or later (wisp is developed and tested on Windows 11) and the Rust MSVC toolchain.
 
----
-
-## Strict Architectural Guarantees
-
-1. **Zero-Audio Wallpaper Policy (Never in Windows Volume Mixer):**
-   `wisp-wallpaper` explicitly calls:
-   ```rust
-   reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
-   reader.SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, true)?;
-   ```
-   Audio streams are never selected or decoded, and WASAPI is never opened for wallpaper playback.
-
-2. **Ultra-Low-GPU Zero-Copy Hardware Video Decode & Exact PTS Pacing:**
-   - `IMFSourceReader` decodes via DXVA into GPU `NV12` textures (`IMFDXGIBuffer::GetResource`, zero CPU readback).
-   - The device is created on the DXGI adapter whose output drives the monitor (no cross-adapter copies on hybrid laptops).
-   - Each new frame is converted once, by a pixel shader that samples the decoder's `NV12` planes directly, into a monitor-sized opaque `BGRA8` swap chain (`DXGI_ALPHA_MODE_IGNORE`, `FLIP_DISCARD`, `Present(0, 0)`). DWM then composes a plain opaque surface instead of converting and scaling a 4K `NV12` buffer itself every frame.
-   - Presents happen only when a new frame is due, paced to the frame PTS by a sub-millisecond `CreateWaitableTimerExW(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)` timer.
-
-3. **True Zero-Overhead Game Pause (`FPS = 0` & Unhooked Mouse):**
-   When `wisp-pause` detects Fullscreen Exclusive, Borderless Fullscreen, Lock Screen, Display Off, or a configured game process:
-   - `wisp-wallpaper` blocks on a Win32 Event (`WaitForSingleObject`) — zero `ReadSample`, zero GPU convert pass, zero `Present` (`FPS = 0`, 0% CPU/GPU).
-   - `wisp-volume` executes `UnhookWindowsHookEx` on its owning hook thread so zero low-level mouse hook remains installed during gameplay.
-
-4. **Windows 11 22H2/24H2+ XAML Taskbar Compatibility & Clean Restore:**
-   - Keep `wisp_tap.dll` in the same directory as `wisp.exe`.
-   - `wisp-taskbar` attaches `wisp_tap.dll` to `explorer.exe` using Microsoft's documented XAML Diagnostics API (`InitializeXamlDiagnosticsEx` + `IVisualTreeService2`) — zero fragile memory offsets.
-   - `wisp.exe` injects a copy named after the DLL's content hash (`%LOCALAPPDATA%\wisp\tap\`), so an upgraded TAP is loaded even though explorer keeps older copies mapped until it restarts.
-   - Every property write is queued to the taskbar's XAML thread through its `DispatcherQueue`; only `BackgroundFill`/`BackgroundStroke` below `Taskbar.TaskbarFrame` are touched (the thumbnail hover flyout keeps its background).
-   - `wisp_tap.dll` monitors `wisp.exe`'s process handle (`OpenProcess(PROCESS_SYNCHRONIZE)`); whether `wisp.exe` exits cleanly or terminates unexpectedly, `wisp_tap.dll` immediately calls `ClearProperty` to restore `BackgroundFill`/`BackgroundStroke` and unadvise cleanly.
-
----
-
-## Quick Start
-
-### Prerequisites
-- Windows 10 (1903+) or Windows 11 (including 22H2/23H2/24H2+ Build 26100/26300+)
-- Rust toolchain (Edition 2024, MSVC target)
-
-### Build & Run
 ```powershell
+git clone https://github.com/Nhathuy7080zz/wisp.git
+cd wisp
 cargo build --release --workspace
-Copy-Item wisp.example.toml wisp.toml
-# Ensure wisp.exe, wisp-ui.exe, and wisp_tap.dll remain in the same directory:
-Start-Process .\target\release\wisp.exe -ArgumentList "--config","wisp.toml"
-```
-Diagnostics are written automatically to **`%LOCALAPPDATA%\wisp\wisp.log`** (auto-rotated at 2 MB).
-
-### CLI Options
-```text
-wisp.exe [--config <PATH>] [--check-config] [--smoke-test] [--soak-test] [--restore]
-wisp-ui.exe [--config <PATH>] [--smoke-test]
+.\target\release\wisp.exe
 ```
 
----
+Keep `wisp.exe`, `wisp-ui.exe` and `wisp_tap.dll` in the same folder. To have wisp start when you sign in, turn on **Start with Windows** in Settings.
 
-## Measured Release Verification (Windows 11 Build 26300)
+## Using wisp
 
-Verified with `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `cargo build --release --workspace`:
+wisp sits in the notification area.
 
-| Metric | Measured Result |
+| On the tray icon | What happens |
 |---|---|
-| PE Subsystem (`wisp.exe`, `wisp-ui.exe`) | **`WINDOWS_GUI` (`2`)** — zero console window on launch |
-| Release artifacts | `wisp.exe`, `wisp-ui.exe`, `wisp_tap.dll` |
-| Workspace unit tests | **63 / 63 passed** (0 warnings under `clippy::pedantic -D warnings`) |
-| Idle CPU | **0.0%** |
-| Running, 1080p60 HEVC wallpaper, desktop visible | `wisp.exe` CPU 0.2%, ~20 MB working set, GPU Video Decode ~12% + 3D ~5.5%; `dwm.exe` < 0.1% |
-| Running, 4K48 H.264 wallpaper, desktop visible | `wisp.exe` GPU Video Decode ~37% (decoder cost of the file itself) + 3D ~5.5%; `dwm.exe` 3D < 3% |
-| Paused (fullscreen / borderless game) | `wisp.exe` CPU 0.00%, no GPU engine above 0.05%, mouse hook removed |
+| Click | Pause or resume |
+| Double-click | Open Settings, or bring it to the front if it's already open |
+| Right-click | Menu: pause, Settings, reload config, exit |
 
-## Known Limitations
+Hover the icon to see whether wisp is running or paused, and why. The icon turns grey while wisp is paused.
 
-- **Video decode cost follows the source file.** A 4K H.264 file keeps the GPU's video-decode engine around 37% busy on an Intel Arc iGPU; a 1080p source costs about a third of that. Use a 1080p (or 30 fps) video for the lowest load.
-- **Dynamic (dock) taskbar islands with a DWM backdrop.** With the `Blur`, `Acrylic`, `Opaque` or a tinted `Clear` style, Windows paints the backdrop across the bounding box of the taskbar's region, so the gap between the app island and the tray island stays tinted. The islands are cut cleanly with the `Normal` style and an untinted `Clear` style.
-| 25-cycle Pause ↔ Resume Soak (`--soak-test`) | **+0 Kernel Handles, +0 GDI Objects, +0 User Objects** |
+Settings is a separate program, `wisp-ui.exe`. It only runs while its window is open, and closing the window gives all of its memory back. Add videos on the **Wallpapers** page or drop them onto the window. MP4, MKV, WebM and MOV files work if Windows can play them; HEVC, VP9 and AV1 need the matching codec extension from the Microsoft Store.
 
----
+## Configuration
+
+Settings saves everything to `wisp.toml`, and wisp applies a change as soon as the file is saved. You can edit the file by hand too: [`wisp.example.toml`](wisp.example.toml) lists every option with a comment. wisp looks for `wisp.toml` next to `wisp.exe` first, then at `%APPDATA%\wisp\wisp.toml`. Use `--config <path>` to point it somewhere else.
+
+```toml
+[general]
+language = "auto"   # auto (follow Windows) | vi | en
+
+[logging]
+enabled = false     # write %LOCALAPPDATA%\wisp\wisp.log
+level = "info"
+```
+
+## Logs and troubleshooting
+
+Logging is off by default. wisp writes no log file and spends nothing on logging. When you need a log, set `enabled = true` under `[logging]`, or start wisp with a flag:
+
+```powershell
+.\wisp.exe --log      # log at the level set in wisp.toml
+.\wisp.exe --debug    # log everything, at debug level
+```
+
+The log is written to `%LOCALAPPDATA%\wisp\wisp.log` and starts over at 2 MB. A few other options help when something goes wrong:
+
+| Option | What it does |
+|---|---|
+| `--check-config` | Check `wisp.toml` for mistakes and exit |
+| `--restore` | Undo shell tweaks left behind, for example after a crash, and exit |
+| `--smoke-test` | Start every part of wisp once and exit |
+| `--soak-test` | Pause and resume 25 times and check that no handles leak |
+
+## Resource use
+
+Measured on Windows 11 build 26300 with an Intel Arc iGPU, with the desktop visible:
+
+| Situation | wisp.exe |
+|---|---|
+| Paused (game, lock screen, display off) | 0% CPU, no GPU engine above 0.05%, mouse hook removed |
+| 1080p60 HEVC wallpaper | 0.2% CPU, about 12% of the video decoder, 5.5% 3D |
+| 4K48 H.264 wallpaper | about 38% of the video decoder, 6.5% 3D |
+
+After 25 pause/resume cycles, kernel, GDI and USER handle counts are where they started.
+
+## Known limitations
+
+- Decode cost depends on the video. A 4K file costs about three times as much as a 1080p one, and a very short clip with a single keyframe makes the decoder's load climb and fall once per loop. wisp won't lower the resolution or frame rate to hide this, so use a 1080p or 30 fps file if you want the lightest load.
+- Snapped windows don't count as maximized: two windows snapped side by side that fill the screen won't pause the wallpaper. Only maximized, fullscreen and borderless fullscreen windows do.
+- In dock mode with Blur, Acrylic, Opaque or a tinted Clear style, Windows paints the backdrop across the whole taskbar area, so the gap between the icons and the tray stays tinted. The default style and an untinted Clear style leave a clean gap.
+
+## How it works
+
+- Wallpaper: Media Foundation decodes each frame into memory on the graphics card that drives the monitor. One shader pass converts it for a flip-model swap chain shown through DirectComposition, and a high-resolution timer paces frames to their timestamps.
+- Taskbar: wisp reacts to window events, so it uses no CPU while nothing changes, and sets the backdrop with `SetWindowCompositionAttribute`. On Windows 11, a small DLL (`wisp_tap.dll`) uses Microsoft's XAML Diagnostics API to clear the taskbar's own background, and restores it when wisp exits or crashes.
+- Volume: a low-level mouse hook that only compares the cursor with the taskbar's position and passes the change to a Core Audio thread.
+
+The code is split into crates under [`crates/`](crates/).
+
+## Acknowledgements
+
+wisp is an independent Rust project built on ideas from these four projects, and the credit for those ideas belongs to their authors. For the complete, mature version of a feature, use the original.
+
+- [Lively Wallpaper](https://github.com/lively-community/lively): video wallpapers behind the desktop icons, paused automatically when a game or fullscreen app is in front.
+- [TranslucentTB](https://github.com/translucenttb/translucenttb): a different taskbar look for each desktop state, and using XAML Diagnostics to restyle the Windows 11 taskbar.
+- [Windhawk](https://github.com/ramensoftware/windhawk): its taskbar mods, scroll-to-change-volume among them, and the rule that every tweak is opt-in and can be undone.
+- [RoundedTB](https://github.com/RoundedTB/RoundedTB): rounded corners and margins, dock mode, a separate tray, and a full-width taskbar while a window is maximized.
 
 ## License
 
-Licensed under the **GNU General Public License v3.0** — see [`LICENSE`](LICENSE).
+GPL-3.0. See [LICENSE](LICENSE).
