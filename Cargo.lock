@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-daemon"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-pause"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
  "tracing",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-tap"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "windows",
  "wisp-core",
@@ -721,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-taskbar"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
  "tracing",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-tweaks"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "serde",
  "thiserror",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "windows",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-volume"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "crossbeam-channel",
  "thiserror",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "wisp-wallpaper"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
  "tracing",
