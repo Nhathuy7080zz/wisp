@@ -32,21 +32,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_OBJECT_CLOAKED,
     EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
     EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW,
-    GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
-    MSG, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE, PBT_POWERSETTINGCHANGE, PostMessageW,
-    PostQuitMessage, REGISTER_NOTIFICATION_FLAGS, RegisterClassW, TranslateMessage,
-    WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_THICKFRAME, WTS_CONSOLE_CONNECT,
-    WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    EVENT_SYSTEM_MINIMIZESTART, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetForegroundWindow, GetMessageW, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, MSG, OBJID_WINDOW, PBT_APMPOWERSTATUSCHANGE,
+    PBT_POWERSETTINGCHANGE, PostMessageW, PostQuitMessage, REGISTER_NOTIFICATION_FLAGS,
+    RegisterClassW, TranslateMessage, WINDOW_EX_STYLE, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_THICKFRAME,
+    WTS_CONSOLE_CONNECT, WTS_CONSOLE_DISCONNECT, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 use wisp_core::win32::{OwnedHandle, OwnedHwnd, WinEventHookGuard, wide_null};
-use wisp_core::{PauseConfig, PauseReason, PauseState, Rect};
+use wisp_core::{PauseConfig, PauseReason, PauseState, Rect, rects_cover};
 
 use crate::error::PauseError;
 use crate::evaluator::{
     EnvironmentSnapshot, ForegroundWindowSnapshot, PauseStateTracker, UserNotificationKind,
+    is_shell_window_class,
 };
 
 const MONITOR_WINDOW_CLASS: &str = "WispPauseMonitorWindow";
@@ -54,6 +56,9 @@ const WM_APP_UPDATE_CONFIG: u32 = WM_APP + 10;
 const WM_APP_SET_MANUAL_PAUSE: u32 = WM_APP + 11;
 const WM_APP_RECONCILE: u32 = WM_APP + 12;
 const WM_APP_STOP: u32 = WM_APP + 13;
+/// Slack for hairline seams between tiled windows. Snapped halves measured on Windows 11 touch
+/// exactly, so this only absorbs rounding from third-party tiling tools.
+const COVER_SLACK_PX: i32 = 2;
 
 type PauseCallback = Box<dyn Fn(PauseState) + Send + 'static>;
 
@@ -72,13 +77,23 @@ struct ThreadContext {
 
 impl ThreadContext {
     fn reconcile(&mut self) {
+        let foreground = query_foreground_window();
+        // Enumerating every window costs more than the other checks, so only do it when the
+        // answer can change the decision: a maximized foreground is already handled on its own.
+        let desktop_covered = self.config.enabled
+            && self.config.pause_on_maximized
+            && foreground
+                .as_ref()
+                .is_some_and(|fg| fg.is_visible && !fg.is_minimized && !fg.is_maximized)
+            && query_desktop_covered();
         let env = EnvironmentSnapshot {
             manual_paused: self.manual_paused,
             session_locked: self.session_locked,
             display_off: self.display_off,
             battery_saver: self.battery_saver,
             notification_state: query_notification_state(),
-            foreground: query_foreground_window(),
+            foreground,
+            desktop_covered,
         };
 
         if let Some(new_state) = self.tracker.update(&self.config, &env) {
@@ -572,21 +587,9 @@ fn query_foreground_window() -> Option<ForegroundWindowSnapshot> {
     let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
     let has_window_chrome = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0;
 
-    let mut cloaked: u32 = 0;
-    // SAFETY: DwmGetWindowAttribute writes a 4-byte cloaked mask into `cloaked`.
-    let is_cloaked = unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    }
-    .is_ok()
-        && cloaked != 0;
-
+    let is_cloaked = query_cloaked(hwnd);
     let window_rect = query_window_rect(hwnd)?;
-    let monitor_rect = query_monitor_rect(hwnd)?;
+    let monitor_rect = query_monitor_info(hwnd).map(|info| rect_from(info.rcMonitor))?;
     let class_name = query_window_class(hwnd);
     let process_name = query_process_name(hwnd);
 
@@ -601,6 +604,84 @@ fn query_foreground_window() -> Option<ForegroundWindowSnapshot> {
         is_maximized,
         has_window_chrome,
     })
+}
+
+/// Whether the windows on the foreground window's monitor together hide its whole work area.
+fn query_desktop_covered() -> bool {
+    // SAFETY: GetForegroundWindow is safe to call from any thread.
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return false;
+    }
+    let Some(work_area) = query_monitor_info(fg).map(|info| rect_from(info.rcWork)) else {
+        return false;
+    };
+    let mut scan = CoverScan {
+        work_area,
+        rects: Vec::new(),
+    };
+    // SAFETY: `collect_cover_rect` runs synchronously inside EnumWindows while `scan` is alive on this stack.
+    let _ = unsafe { EnumWindows(Some(collect_cover_rect), LPARAM((&raw mut scan) as isize)) };
+    rects_cover(work_area, &scan.rects, COVER_SLACK_PX)
+}
+
+struct CoverScan {
+    work_area: Rect,
+    rects: Vec<Rect>,
+}
+
+unsafe extern "system" fn collect_cover_rect(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `lparam` is the `&mut CoverScan` passed synchronously by `query_desktop_covered`.
+    let scan = unsafe { &mut *(lparam.0 as *mut CoverScan) };
+    if let Some(rect) = covering_window_rect(hwnd)
+        && rect.intersection_area(scan.work_area) > 0
+    {
+        scan.rects.push(rect);
+    }
+    BOOL(1)
+}
+
+/// Frame bounds of a window that hides what is behind it: visible, not minimized or cloaked,
+/// with a caption or sizing border. Tool windows, click-through overlays and shell surfaces are
+/// skipped because they are often transparent.
+fn covering_window_rect(hwnd: HWND) -> Option<Rect> {
+    // SAFETY: IsWindowVisible, IsIconic and GetWindowLongW only read state of `hwnd`.
+    let (visible, minimized, style, ex_style) = unsafe {
+        (
+            IsWindowVisible(hwnd).as_bool(),
+            IsIconic(hwnd).as_bool(),
+            GetWindowLongW(hwnd, GWL_STYLE) as u32,
+            GetWindowLongW(hwnd, GWL_EXSTYLE) as u32,
+        )
+    };
+    let has_chrome = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0;
+    let see_through = (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_TRANSPARENT.0)) != 0;
+    if !visible || minimized || !has_chrome || see_through || query_cloaked(hwnd) {
+        return None;
+    }
+    if is_shell_window_class(&query_window_class(hwnd)) {
+        return None;
+    }
+    query_window_rect(hwnd)
+}
+
+fn query_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    // SAFETY: DwmGetWindowAttribute writes a 4-byte cloaked mask into `cloaked`.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    }
+    .is_ok()
+        && cloaked != 0
+}
+
+const fn rect_from(r: RECT) -> Rect {
+    Rect::new(r.left, r.top, r.right, r.bottom)
 }
 
 fn query_window_rect(hwnd: HWND) -> Option<Rect> {
@@ -626,7 +707,7 @@ fn query_window_rect(hwnd: HWND) -> Option<Rect> {
     }
 }
 
-fn query_monitor_rect(hwnd: HWND) -> Option<Rect> {
+fn query_monitor_info(hwnd: HWND) -> Option<MONITORINFO> {
     // SAFETY: MonitorFromWindow returns the nearest HMONITOR for `hwnd`.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     if hmon.0.is_null() {
@@ -637,12 +718,9 @@ fn query_monitor_rect(hwnd: HWND) -> Option<Rect> {
         ..Default::default()
     };
     // SAFETY: `info.cbSize` is initialized to the exact size of MONITORINFO.
-    if unsafe { GetMonitorInfoW(hmon, &raw mut info) }.as_bool() {
-        let r = info.rcMonitor;
-        Some(Rect::new(r.left, r.top, r.right, r.bottom))
-    } else {
-        None
-    }
+    unsafe { GetMonitorInfoW(hmon, &raw mut info) }
+        .as_bool()
+        .then_some(info)
 }
 
 fn query_window_class(hwnd: HWND) -> String {

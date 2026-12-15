@@ -264,6 +264,7 @@ fn pause_reason(lang: UiLanguage, reason: &PauseReason) -> String {
             PauseReason::MaximizedWindow { process_name } => {
                 format!("cửa sổ phóng to: {process_name}")
             }
+            PauseReason::WindowsCoverScreen => "cửa sổ phủ kín màn hình".to_string(),
             PauseReason::ProcessRule { process_name } => format!("quy tắc: {process_name}"),
             PauseReason::BatterySaver => "tiết kiệm pin".to_string(),
         },

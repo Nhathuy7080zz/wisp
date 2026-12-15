@@ -7,9 +7,17 @@ pub enum PauseReason {
     LockScreen,
     DisplayOff,
     FullscreenExclusive,
-    BorderlessFullscreen { process_name: String },
-    MaximizedWindow { process_name: String },
-    ProcessRule { process_name: String },
+    BorderlessFullscreen {
+        process_name: String,
+    },
+    MaximizedWindow {
+        process_name: String,
+    },
+    /// Visible windows (snapped, tiled or stacked) hide the whole work area.
+    WindowsCoverScreen,
+    ProcessRule {
+        process_name: String,
+    },
     BatterySaver,
 }
 
@@ -26,6 +34,7 @@ impl fmt::Display for PauseReason {
             Self::MaximizedWindow { process_name } => {
                 write!(f, "maximized window ({process_name})")
             }
+            Self::WindowsCoverScreen => write!(f, "windows cover the screen"),
             Self::ProcessRule { process_name } => write!(f, "process rule ({process_name})"),
             Self::BatterySaver => write!(f, "battery saver enabled"),
         }

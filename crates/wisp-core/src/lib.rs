@@ -17,5 +17,5 @@ pub use config::{
     WispConfig,
 };
 pub use error::ConfigError;
-pub use geometry::{MonitorInfo, Rect, is_taskbar_revealed};
+pub use geometry::{MonitorInfo, Rect, is_taskbar_revealed, rects_cover};
 pub use state::{PauseReason, PauseState};

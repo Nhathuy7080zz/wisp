@@ -100,6 +100,57 @@ pub fn is_taskbar_revealed(taskbar_rect: Rect, monitor_rect: Rect) -> bool {
     (right - left) > 8 && (bottom - top) > 8
 }
 
+/// Returns `true` when the union of `rects` covers all of `target`. Each rect is grown by
+/// `slack_px` on every side first, so hairline gaps between tiled windows still count as covered.
+#[must_use]
+pub fn rects_cover(target: Rect, rects: &[Rect], slack_px: i32) -> bool {
+    if target.is_empty() {
+        return false;
+    }
+    let slack = slack_px.max(0);
+    let grown: Vec<Rect> = rects
+        .iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| {
+            Rect::new(
+                r.left.saturating_sub(slack),
+                r.top.saturating_sub(slack),
+                r.right.saturating_add(slack),
+                r.bottom.saturating_add(slack),
+            )
+        })
+        .collect();
+
+    // Split `target` into cells along every rect edge inside it; each cell is then either wholly
+    // inside or wholly outside each rect, so checking cells one by one decides coverage exactly.
+    let mut xs = vec![target.left, target.right];
+    let mut ys = vec![target.top, target.bottom];
+    for r in &grown {
+        xs.extend(
+            [r.left, r.right]
+                .into_iter()
+                .filter(|&x| x > target.left && x < target.right),
+        );
+        ys.extend(
+            [r.top, r.bottom]
+                .into_iter()
+                .filter(|&y| y > target.top && y < target.bottom),
+        );
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    ys.sort_unstable();
+    ys.dedup();
+
+    xs.windows(2).all(|x| {
+        ys.windows(2).all(|y| {
+            grown
+                .iter()
+                .any(|r| r.left <= x[0] && r.right >= x[1] && r.top <= y[0] && r.bottom >= y[1])
+        })
+    })
+}
+
 /// Snapshot of a physical display monitor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
@@ -135,6 +186,40 @@ mod tests {
         assert!(near_edge.covers_within_tolerance(monitor, 2));
         assert!(!windowed.covers_within_tolerance(monitor, 2));
         assert!(oversized.covers_within_tolerance(monitor, 2));
+    }
+
+    #[test]
+    fn rects_cover_accepts_snapped_layouts_and_rejects_gaps() {
+        // Work area of a 1080p screen with a 32 px taskbar, as measured with two snapped windows.
+        let work = Rect::new(0, 0, 1920, 1048);
+        let left = Rect::new(0, 0, 960, 1048);
+        let right = Rect::new(960, 0, 1920, 1048);
+        assert!(rects_cover(work, &[left, right], 0));
+        assert!(!rects_cover(work, &[left], 2));
+        assert!(!rects_cover(work, &[], 2));
+
+        // Quadrant snap layout plus an unrelated window outside the work area.
+        let quads = [
+            Rect::new(0, 0, 960, 524),
+            Rect::new(960, 0, 1920, 524),
+            Rect::new(0, 524, 960, 1048),
+            Rect::new(960, 524, 1920, 1048),
+            Rect::new(-1920, 0, 0, 1080),
+        ];
+        assert!(rects_cover(work, &quads, 0));
+        // Missing bottom-right quadrant leaves the desktop visible.
+        assert!(!rects_cover(work, &quads[..3], 2));
+
+        // A 1 px seam is absorbed by the slack; a 40 px strip of desktop is not.
+        let seam = [Rect::new(0, 0, 959, 1048), Rect::new(960, 0, 1920, 1048)];
+        assert!(rects_cover(work, &seam, 2));
+        assert!(!rects_cover(work, &seam, 0));
+        let strip = [Rect::new(0, 0, 940, 1048), Rect::new(980, 0, 1920, 1048)];
+        assert!(!rects_cover(work, &strip, 2));
+
+        // One maximized window behind a smaller one covers on its own.
+        let stacked = [Rect::new(400, 200, 1200, 800), work];
+        assert!(rects_cover(work, &stacked, 0));
     }
 
     #[test]

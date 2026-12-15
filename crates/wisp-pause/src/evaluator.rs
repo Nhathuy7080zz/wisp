@@ -36,6 +36,9 @@ pub struct EnvironmentSnapshot {
     pub battery_saver: bool,
     pub notification_state: UserNotificationKind,
     pub foreground: Option<ForegroundWindowSnapshot>,
+    /// Visible windows together hide the whole work area of the foreground window's monitor
+    /// (two snapped halves, a quadrant layout, or anything stacked on a maximized window).
+    pub desktop_covered: bool,
 }
 
 /// Known Windows desktop/shell window classes that must never trigger fullscreen pause.
@@ -145,6 +148,11 @@ pub fn evaluate_pause(config: &PauseConfig, env: &EnvironmentSnapshot) -> PauseS
             return PauseState::Paused(PauseReason::BorderlessFullscreen {
                 process_name: fg.process_name.clone(),
             });
+        }
+
+        // The wallpaper is just as hidden behind snapped windows as behind a maximized one.
+        if config.pause_on_maximized && env.desktop_covered {
+            return PauseState::Paused(PauseReason::WindowsCoverScreen);
         }
     }
 
@@ -384,6 +392,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(evaluate_pause(&cfg, &env), PauseState::Running);
+    }
+
+    #[test]
+    fn snapped_windows_covering_the_screen_follow_pause_on_maximized() {
+        let mut cfg = PauseConfig::default();
+        let mut fg = make_fg(
+            "Chrome_WidgetWin_1",
+            "msedge.exe",
+            Rect::new(0, 0, 960, 1048),
+        );
+        fg.has_window_chrome = true;
+        let env = EnvironmentSnapshot {
+            foreground: Some(fg),
+            desktop_covered: true,
+            ..Default::default()
+        };
+
+        assert_eq!(evaluate_pause(&cfg, &env), PauseState::Running);
+        cfg.pause_on_maximized = true;
+        assert_eq!(
+            evaluate_pause(&cfg, &env),
+            PauseState::Paused(PauseReason::WindowsCoverScreen)
+        );
+
+        let uncovered = EnvironmentSnapshot {
+            desktop_covered: false,
+            ..env.clone()
+        };
+        assert_eq!(evaluate_pause(&cfg, &uncovered), PauseState::Running);
+
+        // An ignored or shell foreground window still never pauses.
+        cfg.ignore_processes = vec!["msedge.exe".to_string()];
+        assert_eq!(evaluate_pause(&cfg, &env), PauseState::Running);
+    }
+
+    #[test]
+    fn borderless_game_reason_wins_over_covered_desktop() {
+        let cfg = PauseConfig {
+            pause_on_maximized: true,
+            ..Default::default()
+        };
+        let env = EnvironmentSnapshot {
+            foreground: Some(make_fg("UnrealWindow", "game.exe", default_monitor())),
+            desktop_covered: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_pause(&cfg, &env),
+            PauseState::Paused(PauseReason::BorderlessFullscreen {
+                process_name: "game.exe".to_string()
+            })
+        );
     }
 
     #[test]
