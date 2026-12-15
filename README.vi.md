@@ -120,4 +120,4 @@ wisp là một dự án Rust độc lập, xây dựng dựa trên ý tưởng t
 
 ## Giấy phép
 
-GPL-3.0. Xem [LICENSE](LICENSE).
+AGPL-3.0. Xem [LICENSE](LICENSE).

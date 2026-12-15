@@ -120,4 +120,4 @@ wisp is an independent Rust project built on ideas from these four projects, and
 
 ## License
 
-GPL-3.0. See [LICENSE](LICENSE).
+AGPL-3.0. See [LICENSE](LICENSE).
