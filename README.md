@@ -1,11 +1,13 @@
 # wisp
 
+[Tiếng Việt](README.vi.md)
+
 wisp is a small tray app for Windows 11. It plays a video as your wallpaper, restyles the taskbar, and lets you change the volume by scrolling over the taskbar. It is written in Rust on top of the Win32 APIs, so no browser engine runs in the background.
 
 ## Features
 
 - Video wallpapers, decoded on the GPU and drawn behind your desktop icons at the file's own resolution and frame rate. The audio track is never opened, so a wallpaper can't make a sound.
-- Automatic pause. When you start a fullscreen or borderless game, lock the PC or the display turns off, the wallpaper stops decoding and CPU and GPU use drop to zero until you're back. You can also pause whenever a window is maximized, or for specific apps.
+- Automatic pause. When you start a fullscreen or borderless game, lock the PC or the display turns off, the wallpaper stops decoding and CPU and GPU use drop to zero until you're back. You can also pause whenever windows fill the screen (one maximized window, or several snapped side by side), or for specific apps.
 - A taskbar look for each situation: Clear, Blur, Acrylic, Opaque or the Windows default, set separately for the desktop, normal windows, maximized windows, Start, Search, Task View and battery saver. Taskbar auto-hide keeps working.
 - A rounded, floating taskbar with margins, a dock mode that shrinks it to its icons, and full width again while a window is maximized.
 - Scroll over the taskbar to change the volume. The mouse hook is removed while you play, so it can't add input lag.
@@ -85,7 +87,6 @@ After 25 pause/resume cycles, kernel, GDI and USER handle counts are where they 
 ## Known limitations
 
 - Decode cost depends on the video. A 4K file costs about three times as much as a 1080p one, and a very short clip with a single keyframe makes the decoder's load climb and fall once per loop. wisp won't lower the resolution or frame rate to hide this, so use a 1080p or 30 fps file if you want the lightest load.
-- Snapped windows don't count as maximized: two windows snapped side by side that fill the screen won't pause the wallpaper. Only maximized, fullscreen and borderless fullscreen windows do.
 - In dock mode with Blur, Acrylic, Opaque or a tinted Clear style, Windows paints the backdrop across the whole taskbar area, so the gap between the icons and the tray stays tinted. The default style and an untinted Clear style leave a clean gap.
 
 ## How it works
