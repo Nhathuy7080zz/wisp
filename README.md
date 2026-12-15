@@ -16,7 +16,15 @@ wisp is a small tray app for Windows 11. It plays a video as your wallpaper, res
 
 ## Install
 
-There are no prebuilt downloads yet, so you build it yourself. You need Windows 10 1903 or later (wisp is developed and tested on Windows 11) and the Rust MSVC toolchain.
+Download the latest `wisp-<version>-setup.exe` from [Releases](https://github.com/Nhathuy7080zz/wisp/releases) and run it. It installs for your account only, into `%LOCALAPPDATA%\Programs\wisp`, so it never asks for administrator rights. wisp needs Windows 10 1903 or later and is developed and tested on Windows 11. The installer isn't code-signed yet, so SmartScreen may warn you: choose More info, then Run anyway.
+
+To have wisp start when you sign in, turn on **Start with Windows** in Settings.
+
+To remove wisp, uninstall it from Settings > Apps. The uninstaller stops wisp, puts the taskbar back and deletes the program, your settings (`%APPDATA%\wisp`), logs and caches (`%LOCALAPPDATA%\wisp`) and the registry entries wisp created. Explorer keeps one small wisp file loaded until it restarts, so the uninstaller offers to restart Explorer; if you say no, the file is deleted the next time you sign in.
+
+### Build from source
+
+You need the Rust MSVC toolchain.
 
 ```powershell
 git clone https://github.com/Nhathuy7080zz/wisp.git
@@ -25,7 +33,11 @@ cargo build --release --workspace
 .\target\release\wisp.exe
 ```
 
-Keep `wisp.exe`, `wisp-ui.exe` and `wisp_tap.dll` in the same folder. To have wisp start when you sign in, turn on **Start with Windows** in Settings.
+Keep `wisp.exe`, `wisp-ui.exe` and `wisp_tap.dll` in the same folder. To build the installer too, install [Inno Setup 7](https://jrsoftware.org/isinfo.php) and run the command below; the installer is written to `target\installer\`.
+
+```powershell
+& "C:\Program Files\Inno Setup 7\ISCC.exe" installer\wisp.iss
+```
 
 ## Using wisp
 

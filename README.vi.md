@@ -16,7 +16,15 @@ wisp là một ứng dụng nhỏ chạy dưới khay hệ thống của Windows
 
 ## Cài đặt
 
-Hiện chưa có bản dựng sẵn để tải, nên bạn cần tự build. Bạn cần Windows 10 1903 trở lên (wisp được phát triển và thử trên Windows 11) và bộ công cụ Rust MSVC.
+Tải file `wisp-<phiên bản>-setup.exe` mới nhất ở trang [Releases](https://github.com/Nhathuy7080zz/wisp/releases) rồi chạy. Bộ cài chỉ cài cho tài khoản của bạn, vào `%LOCALAPPDATA%\Programs\wisp`, nên không bao giờ hỏi quyền quản trị. wisp cần Windows 10 1903 trở lên và được phát triển, thử nghiệm trên Windows 11. Bộ cài chưa được ký số, nên SmartScreen có thể cảnh báo: chọn More info, rồi Run anyway.
+
+Muốn wisp tự chạy khi đăng nhập, bật **Khởi động cùng Windows** trong Cài đặt.
+
+Để gỡ wisp, vào Settings > Apps và chọn Uninstall. Trình gỡ cài đặt sẽ tắt wisp, trả taskbar về như cũ, rồi xóa chương trình, cài đặt của bạn (`%APPDATA%\wisp`), log và bộ nhớ đệm (`%LOCALAPPDATA%\wisp`) cùng các mục registry wisp đã tạo. Explorer giữ một file nhỏ của wisp cho tới khi khởi động lại, nên trình gỡ sẽ hỏi có khởi động lại Explorer không; nếu bạn chọn không, file đó được xóa ở lần đăng nhập sau.
+
+### Build từ mã nguồn
+
+Bạn cần bộ công cụ Rust MSVC.
 
 ```powershell
 git clone https://github.com/Nhathuy7080zz/wisp.git
@@ -25,7 +33,11 @@ cargo build --release --workspace
 .\target\release\wisp.exe
 ```
 
-Để `wisp.exe`, `wisp-ui.exe` và `wisp_tap.dll` chung một thư mục. Muốn wisp tự chạy khi đăng nhập, bật **Khởi động cùng Windows** trong Cài đặt.
+Để `wisp.exe`, `wisp-ui.exe` và `wisp_tap.dll` chung một thư mục. Muốn build cả bộ cài, cài [Inno Setup 7](https://jrsoftware.org/isinfo.php) rồi chạy lệnh dưới đây; bộ cài được ghi vào `target\installer\`.
+
+```powershell
+& "C:\Program Files\Inno Setup 7\ISCC.exe" installer\wisp.iss
+```
 
 ## Sử dụng
 
