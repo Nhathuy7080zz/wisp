@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use wisp_core::ipc::{DaemonStatus, MonitorStatusInfo};
 use wisp_core::{
-    MonitorWallpaperConfig, RgbaColor, ScaleMode, ShapeMargins, TaskbarAlignment,
+    LanguagePref, MonitorWallpaperConfig, RgbaColor, ScaleMode, ShapeMargins, TaskbarAlignment,
     TaskbarAppearance, TaskbarStyle, UiLanguage, WispConfig,
 };
 
@@ -133,8 +133,8 @@ pub enum UiAction {
 
     // System
     ToggleStartWithWindows,
-    SetLanguage(UiLanguage),
-    SetLogLevel(String),
+    SetLanguage(LanguagePref),
+    ToggleLogging,
     OpenConfigFolder,
     OpenLogFile,
     ResetDefaults,
@@ -155,6 +155,8 @@ pub struct UiState {
     pub config_path: PathBuf,
     pub log_path: PathBuf,
     pub config: WispConfig,
+    /// Windows display language, read once at startup (used when `general.language = "auto"`).
+    pub system_lang: UiLanguage,
     pub daemon_connected: bool,
     pub status: Option<Box<DaemonStatus>>,
     pub screen: Screen,
@@ -198,6 +200,7 @@ impl UiState {
             config_path,
             log_path,
             config,
+            system_lang: wisp_core::win32::system_ui_language(),
             daemon_connected,
             status,
             screen: Screen::Dashboard,
@@ -262,6 +265,7 @@ impl UiState {
             config_path,
             log_path: WispConfig::state_dir().join("wisp.log"),
             config,
+            system_lang: wisp_core::win32::system_ui_language(),
             daemon_connected: true,
             status: Some(Box::new(status)),
             screen: Screen::Dashboard,
@@ -280,8 +284,9 @@ impl UiState {
     }
 
     #[must_use]
-    pub const fn lang(&self) -> UiLanguage {
-        self.config.general.language
+    pub fn lang(&self) -> UiLanguage {
+        let system = self.system_lang;
+        self.config.general.language.resolve_with(|| system)
     }
 
     pub fn poll_telemetry(&mut self) {

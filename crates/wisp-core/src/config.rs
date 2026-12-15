@@ -10,6 +10,7 @@ use crate::error::ConfigError;
 #[serde(default)]
 pub struct WispConfig {
     pub general: GeneralConfig,
+    pub logging: LoggingConfig,
     pub pause: PauseConfig,
     pub taskbar: TaskbarConfig,
     pub volume: VolumeConfig,
@@ -17,30 +18,74 @@ pub struct WispConfig {
     pub tweaks: TweaksConfig,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Language the UI and tray are actually rendered in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiLanguage {
-    #[default]
     Vi,
     En,
+}
+
+/// `general.language`: follow the Windows display language, or force one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguagePref {
+    #[default]
+    Auto,
+    Vi,
+    En,
+}
+
+impl LanguagePref {
+    /// Resolves the preference; `system` is only asked when the preference is `Auto`.
+    #[must_use]
+    pub fn resolve_with(self, system: impl FnOnce() -> UiLanguage) -> UiLanguage {
+        match self {
+            Self::Auto => system(),
+            Self::Vi => UiLanguage::Vi,
+            Self::En => UiLanguage::En,
+        }
+    }
+
+    /// Resolves `Auto` against the Windows display language.
+    #[cfg(all(windows, feature = "win32"))]
+    #[must_use]
+    pub fn resolve(self) -> UiLanguage {
+        self.resolve_with(crate::win32::system_ui_language)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GeneralConfig {
-    pub log_level: String,
     pub start_paused: bool,
-    pub language: UiLanguage,
+    pub language: LanguagePref,
     pub start_with_windows: bool,
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
-            log_level: "info".to_string(),
             start_paused: false,
-            language: UiLanguage::Vi,
+            language: LanguagePref::Auto,
             start_with_windows: false,
+        }
+    }
+}
+
+/// `[logging]`: off by default, so nothing is written to disk and log calls stay a cheap no-op.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// Write `%LOCALAPPDATA%\wisp\wisp.log` (read at startup; `wisp --log` forces it on).
+    pub enabled: bool,
+    pub level: String,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            level: "info".to_string(),
         }
     }
 }
@@ -321,13 +366,13 @@ impl WispConfig {
         let valid_levels = ["trace", "debug", "info", "warn", "error"];
         if !valid_levels
             .iter()
-            .any(|lvl| lvl.eq_ignore_ascii_case(self.general.log_level.trim()))
+            .any(|lvl| lvl.eq_ignore_ascii_case(self.logging.level.trim()))
         {
             return Err(ConfigError::Validation {
-                field: "general.log_level",
+                field: "logging.level",
                 reason: format!(
                     "expected one of trace|debug|info|warn|error, got '{}'",
-                    self.general.log_level
+                    self.logging.level
                 ),
             });
         }
@@ -435,8 +480,9 @@ mod tests {
     #[test]
     fn parses_partial_override_and_round_trips() {
         let raw = r##"
-[general]
-log_level = "debug"
+[logging]
+enabled = true
+level = "debug"
 
 [volume]
 step_percent = 5.0
@@ -456,7 +502,8 @@ smart_autohide = true
 taskbar_alignment = "left"
 "##;
         let cfg = WispConfig::from_toml_str(raw).unwrap();
-        assert_eq!(cfg.general.log_level, "debug");
+        assert!(cfg.logging.enabled);
+        assert_eq!(cfg.logging.level, "debug");
         assert!((cfg.volume.step_percent - 5.0).abs() < f32::EPSILON);
         assert_eq!(cfg.taskbar.desktop.style, TaskbarStyle::Blur);
         assert_eq!(cfg.wallpaper.scale, ScaleMode::Fit);
@@ -474,6 +521,31 @@ taskbar_alignment = "left"
         assert!(cfg.taskbar.enabled);
         assert!(cfg.volume.enabled);
         assert!(!cfg.tweaks.enabled);
+    }
+
+    #[test]
+    fn logging_is_off_and_language_follows_windows_by_default() {
+        let cfg = WispConfig::default();
+        assert!(!cfg.logging.enabled);
+        assert_eq!(cfg.general.language, LanguagePref::Auto);
+        assert_eq!(
+            LanguagePref::Auto.resolve_with(|| UiLanguage::Vi),
+            UiLanguage::Vi
+        );
+        assert_eq!(
+            LanguagePref::En.resolve_with(|| unreachable!("forced language never asks Windows")),
+            UiLanguage::En
+        );
+    }
+
+    #[test]
+    fn older_config_keeps_explicit_language_and_ignores_legacy_log_level() {
+        let cfg =
+            WispConfig::from_toml_str("[general]\nlog_level = \"debug\"\nlanguage = \"vi\"\n")
+                .unwrap();
+        assert_eq!(cfg.general.language, LanguagePref::Vi);
+        assert!(!cfg.logging.enabled);
+        assert_eq!(cfg.logging.level, "info");
     }
 
     #[test]
@@ -519,7 +591,7 @@ taskbar_alignment = "left"
 
     #[test]
     fn rejects_invalid_log_level_and_tolerance() {
-        assert!(WispConfig::from_toml_str("[general]\nlog_level = \"verbose\"\n").is_err());
+        assert!(WispConfig::from_toml_str("[logging]\nlevel = \"verbose\"\n").is_err());
         assert!(WispConfig::from_toml_str("[pause]\nborderless_tolerance_px = -1\n").is_err());
         assert!(WispConfig::from_toml_str("[pause]\nborderless_tolerance_px = 999\n").is_err());
         assert!(WispConfig::from_toml_str("[wallpaper]\nmax_fps = 300\n").is_err());

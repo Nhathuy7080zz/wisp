@@ -3,10 +3,14 @@
 # Hot-reloaded automatically when saved.
 
 [general]
-log_level = "info" # trace | debug | info | warn | error
 start_paused = false
-language = "vi" # vi | en
+language = "auto" # auto (follow Windows) | vi | en
 start_with_windows = false
+
+[logging]
+# Off by default: nothing is written to disk. `wisp --log` / `wisp --debug` turn it on for one run.
+enabled = false
+level = "info" # trace | debug | info | warn | error
 
 [pause]
 enabled = true

@@ -26,6 +26,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN,
 };
@@ -33,17 +34,19 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, ES_AUTOHSCROLL, GWL_WNDPROC, GWLP_USERDATA, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, IDC_ARROW, IDC_HAND, KillTimer,
-    LoadCursorW, MINMAXINFO, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SendMessageW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WM_TIMER, WNDCLASSW,
-    WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_TABSTOP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON, IDC_ARROW, IDC_HAND,
+    IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MINMAXINFO, MSG,
+    PostQuitMessage, RegisterClassExW, SM_CXICON, SM_CXSMICON, SW_SHOW, SYSTEM_METRICS_INDEX,
+    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE,
+    WM_TIMER, WNDCLASSEXW, WNDPROC, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR};
 use wisp_core::WispConfig;
-use wisp_core::win32::{ComGuard, OwnedHwnd, wide_null};
+use wisp_core::win32::{ComGuard, OwnedHicon, OwnedHwnd, wide_null};
 
 use crate::app::{DipRect, ProcessListTarget, UiAction, UiState};
 use crate::i18n::{Screen, t};
@@ -51,7 +54,9 @@ use crate::renderer::UiRenderer;
 use crate::theme::{INITIAL_HEIGHT, INITIAL_WIDTH, MIN_HEIGHT, MIN_WIDTH};
 use crate::thumbnails::ThumbnailWorker;
 
-const UI_CLASS_NAME: &str = "WispFluentControlCenter";
+const UI_CLASS_NAME: &str = wisp_core::ipc::UI_WINDOW_CLASS;
+/// App icon resource id embedded by `build.rs`.
+const IDI_APP: u16 = 1;
 const WM_APP_THUMB_READY: u32 = WM_APP + 101;
 const WM_APP_EDIT_COMMIT: u32 = WM_APP + 102;
 const WM_APP_EDIT_CANCEL: u32 = WM_APP + 103;
@@ -423,18 +428,15 @@ impl WindowRuntime {
                     !self.state.config.general.start_with_windows;
                 self.state.persist_and_apply();
             }
-            UiAction::SetLanguage(lang) => {
-                self.state.config.general.language = lang;
+            UiAction::SetLanguage(pref) => {
+                self.state.config.general.language = pref;
                 self.state.persist_and_apply();
-                let title = wide_null(match lang {
-                    wisp_core::UiLanguage::Vi => "wisp — Trung tâm điều khiển",
-                    wisp_core::UiLanguage::En => "wisp — Control Center",
-                });
+                let title = wide_null(window_title(self.state.lang()));
                 // SAFETY: Updates top-level window title bar text cleanly.
                 let _ = unsafe { SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr())) };
             }
-            UiAction::SetLogLevel(lvl) => {
-                self.state.config.general.log_level = lvl;
+            UiAction::ToggleLogging => {
+                self.state.config.logging.enabled = !self.state.config.logging.enabled;
                 self.state.persist_and_apply();
             }
             UiAction::OpenConfigFolder => {
@@ -530,27 +532,61 @@ fn main() -> Result<()> {
     run_window(cli.config_path)
 }
 
+/// Loads the embedded app icon (resource ID 1) at the given system-metric size for the system DPI.
+fn load_app_icon(
+    hinstance: windows::Win32::Foundation::HMODULE,
+    metric: SYSTEM_METRICS_INDEX,
+) -> Option<OwnedHicon> {
+    // SAFETY: Reads the system DPI and the matching icon metric; no preconditions.
+    let size = unsafe { GetSystemMetricsForDpi(metric, GetDpiForSystem()) };
+    // SAFETY: MAKEINTRESOURCE(1) passes the integer id in the pointer's low word; the icon is not
+    // LR_SHARED, so `OwnedHicon` destroys it.
+    let handle = unsafe {
+        LoadImageW(
+            Some(hinstance.into()),
+            PCWSTR(usize::from(IDI_APP) as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()?;
+    OwnedHicon::new(HICON(handle.0))
+}
+
+const fn window_title(lang: wisp_core::UiLanguage) -> &'static str {
+    match lang {
+        wisp_core::UiLanguage::Vi => "wisp — Trung tâm điều khiển",
+        wisp_core::UiLanguage::En => "wisp — Control Center",
+    }
+}
+
 fn run_window(config_path: PathBuf) -> Result<()> {
     let class_name = wide_null(UI_CLASS_NAME);
     // SAFETY: Queries current executable module handle.
     let hinstance = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW failed")?;
     let cursor = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+    // Title bar / Alt-Tab icons from the embedded app icon (build.rs, ID 1). Kept alive until
+    // the window is gone.
+    let big_icon = load_app_icon(hinstance, SM_CXICON);
+    let small_icon = load_app_icon(hinstance, SM_CXSMICON);
 
-    let wc = WNDCLASSW {
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(main_wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: big_icon.as_ref().map_or_default(OwnedHicon::raw),
+        hIconSm: small_icon.as_ref().map_or_default(OwnedHicon::raw),
         hCursor: cursor,
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
     // SAFETY: Registers main window class cleanly.
-    let _ = unsafe { RegisterClassW(&raw const wc) };
+    let _ = unsafe { RegisterClassExW(&raw const wc) };
 
     let state = UiState::load(config_path);
-    let title = wide_null(match state.lang() {
-        wisp_core::UiLanguage::Vi => "wisp — Trung tâm điều khiển",
-        wisp_core::UiLanguage::En => "wisp — Control Center",
-    });
+    let title = wide_null(window_title(state.lang()));
 
     // SAFETY: Creates main Fluent Mica window cleanly.
     let raw_hwnd = unsafe {

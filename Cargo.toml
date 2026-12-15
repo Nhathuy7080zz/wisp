@@ -28,6 +28,7 @@ toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 windows = "0.101"
+winresource = "0.1"
 
 wisp-core = { path = "crates/wisp-core" }
 wisp-pause = { path = "crates/wisp-pause" }

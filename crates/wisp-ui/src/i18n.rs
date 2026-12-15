@@ -66,342 +66,214 @@ pub const fn nav_label(lang: UiLanguage, screen: Screen) -> &'static str {
 }
 
 #[must_use]
-pub const fn screen_subtitle(lang: UiLanguage, screen: Screen) -> &'static str {
-    match (lang, screen) {
-        (UiLanguage::Vi, Screen::Dashboard) => {
-            "Trạng thái hoạt động, bật/tắt nhanh từng module và thông số tài nguyên thực tế."
-        }
-        (UiLanguage::Vi, Screen::Wallpapers) => {
-            "Quản lý video hình nền phần cứng zero-copy (không âm thanh) theo từng màn hình."
-        }
-        (UiLanguage::Vi, Screen::Taskbar) => {
-            "Tùy biến hiệu ứng nền Taskbar theo ngữ cảnh, tương thích hoàn toàn Auto-Hide."
-        }
-        (UiLanguage::Vi, Screen::VolumeTweaks) => {
-            "Lăn chuột chỉnh âm lượng trên Taskbar và các Shell Tweaks an toàn (tắt mặc định)."
-        }
-        (UiLanguage::Vi, Screen::PauseRules) => {
-            "Tự động đưa CPU/GPU về 0% và gỡ mouse hook khi chơi game hoặc che màn hình."
-        }
-        (UiLanguage::Vi, Screen::System) => {
-            "Khởi động cùng Windows, ngôn ngữ, tệp cấu hình và điều khiển tiến trình nền."
-        }
-        (UiLanguage::En, Screen::Dashboard) => {
-            "Live daemon status, quick module switches, and real-time resource telemetry."
-        }
-        (UiLanguage::En, Screen::Wallpapers) => {
-            "Manage zero-copy GPU video-only wallpapers per monitor with cached thumbnails."
-        }
-        (UiLanguage::En, Screen::Taskbar) => {
-            "Event-driven Taskbar backdrop styling per desktop state with full Auto-Hide safety."
-        }
-        (UiLanguage::En, Screen::VolumeTweaks) => {
-            "Taskbar scroll-to-volume control and opt-in safe Shell Tweaks (restored on exit)."
-        }
-        (UiLanguage::En, Screen::PauseRules) => {
-            "Drop CPU/GPU to 0% and unhook mouse input automatically during games or fullscreen."
-        }
-        (UiLanguage::En, Screen::System) => {
-            "Startup behavior, language, config/log shortcuts, and clean daemon lifecycle."
-        }
-    }
-}
-
-#[must_use]
 pub fn t(lang: UiLanguage, key: &str) -> &'static str {
     match lang {
         UiLanguage::Vi => match key {
-            "daemon_connected" => "Daemon đang chạy",
-            "daemon_offline" => "Chế độ ngoại tuyến (file)",
-            "status_running" => "Đang hoạt động",
+            "daemon_connected" => "Đã kết nối wisp",
+            "daemon_offline" => "wisp chưa chạy",
+            "status_running" => "Đang chạy",
             "status_paused" => "Đang tạm dừng",
             "btn_pause" => "Tạm dừng",
             "btn_resume" => "Tiếp tục",
             "pause_reason_prefix" => "Lý do:",
-            "active_desc" => "Hình nền phần cứng zero-copy và các module đang chạy bình thường.",
-            "sec_telemetry" => "Tài nguyên tiến trình nền (wisp.exe)",
-            "sec_modules" => "Điều khiển nhanh Module",
-            "metric_cpu" => "CPU nền",
-            "metric_ram" => "RAM (WS)",
-            "metric_fps" => "FPS thực tế",
+            "uptime" => "Đã chạy",
+            "active_desc" => "Mọi module đang hoạt động.",
+            "sec_telemetry" => "Tài nguyên",
+            "sec_modules" => "Module",
+            "metric_cpu" => "CPU",
+            "metric_ram" => "RAM",
+            "metric_fps" => "FPS",
             "metric_autohide" => "Auto-Hide",
-            "metric_hook" => "Mouse Hook",
+            "metric_hook" => "Hook chuột",
             "state_on" => "Bật",
             "state_off" => "Tắt",
-            "state_attached" => "Đang gắn",
+            "state_attached" => "Đã gắn",
             "state_unhooked" => "Đã gỡ",
-            "mod_wallpaper" => "Hình nền động GPU",
-            "mod_wallpaper_desc" => "Giải mã NV12 phần cứng, 0% âm thanh",
-            "mod_taskbar" => "Giao diện Taskbar",
-            "mod_taskbar_desc" => "Hiệu ứng theo ngữ cảnh, 0% CPU chờ",
-            "mod_volume" => "Lăn chuột âm lượng",
-            "mod_volume_desc" => "Cuộn trên Taskbar, tự gỡ khi chơi game",
-            "mod_tweaks" => "Shell Tweaks an toàn",
-            "mod_tweaks_desc" => "Tùy chọn opt-in, khôi phục sạch khi thoát",
+            "mod_wallpaper" => "Hình nền động",
+            "mod_taskbar" => "Hiệu ứng Taskbar",
+            "mod_volume" => "Lăn chuột chỉnh âm lượng",
+            "mod_tweaks" => "Shell Tweaks",
 
-            "wp_monitors" => "Chọn màn hình áp dụng",
+            "wp_monitors" => "Màn hình",
+            "wp_library" => "Thư viện",
             "wp_all_monitors" => "Tất cả màn hình",
             "wp_add_video" => "+ Thêm video",
             "wp_add_folder" => "+ Thêm thư mục",
             "wp_clear_override" => "Dùng chung",
-            "wp_scale_mode" => "Chế độ co giãn",
+            "wp_scale_mode" => "Co giãn",
             "wp_fps_limit" => "Giới hạn FPS",
             "wp_fps_native" => "Gốc",
-            "wp_drop_hint" => "Kéo-thả video (.mp4, .mkv, .webm) vào cửa sổ",
-            "wp_empty_title" => "Chưa có video nào trong thư viện",
-            "wp_empty_sub" => {
-                "Thêm tệp video hoặc thư mục; ảnh thu nhỏ được tạo 1 lần bằng Media Foundation và lưu đệm ra đĩa."
-            }
+            "wp_drop_hint" => "Kéo thả video vào cửa sổ",
+            "wp_empty_title" => "Thư viện trống",
+            "wp_empty_sub" => "Thêm video hoặc kéo thả vào đây.",
             "wp_active_badge" => "Đang phát",
 
-            "tb_enable" => "Bật hiệu ứng Taskbar",
-            "tb_enable_sub" => "Tự động đổi hiệu ứng theo cửa sổ, 0% CPU chờ.",
-            "tb_hide_border" => "Ẩn đường viền trên Taskbar",
-            "tb_hide_border_sub" => "Loại bỏ đường kẻ 1px phía trên Taskbar Win11.",
-            "tb_context" => "Ngữ cảnh áp dụng",
-            "tb_style" => "Kiểu hiệu ứng bề mặt",
-            "tb_color_tint" => "Màu phủ & Độ mờ (Opacity)",
+            "tb_enable" => "Hiệu ứng Taskbar",
+            "tb_hide_border" => "Ẩn viền trên",
+            "tb_context" => "Ngữ cảnh",
+            "tb_style" => "Hiệu ứng",
+            "tb_color_tint" => "Màu phủ",
             "tb_opacity" => "Độ mờ",
-            "tb_preview" => "Xem trước trực quan",
-            "tb_shape_section" => "Hình dạng Taskbar (kiểu RoundedTB)",
+            "tb_preview" => "Xem trước",
+            "tb_shape_section" => "Hình dạng Taskbar",
             "tb_shape" => "Bo góc & tách lề",
-            "tb_shape_sub" => "Taskbar nổi, bo tròn; khoảng lề cho click xuyên qua.",
-            "tb_shape_dynamic" => "Chế độ Dock (Dynamic)",
-            "tb_shape_dynamic_sub" => "Co theo số icon; tách gọn nhất với kiểu Normal/Clear.",
-            "tb_shape_tray" => "Hiện khay hệ thống",
-            "tb_shape_tray_sub" => "Ở chế độ Dock, giữ khay & đồng hồ thành đảo riêng.",
+            "tb_shape_dynamic" => "Chế độ Dock",
+            "tb_shape_tray" => "Giữ khay hệ thống",
             "tb_shape_fill" => "Trải rộng khi phóng to",
-            "tb_shape_fill_sub" => "Trả về Taskbar đầy đủ khi có cửa sổ maximize.",
-            "tb_shape_radius" => "Bán kính bo góc",
+            "tb_shape_radius" => "Bo góc",
             "tb_shape_margin" => "Khoảng lề",
-            "tb_autohide_ok" => {
-                "Auto-Hide đang BẬT — wisp chỉ áp dụng hiệu ứng khi Taskbar trượt lên, không giữ focus."
-            }
-            "tb_autohide_std" => {
-                "Chế độ Taskbar cố định — áp dụng hiệu ứng trực tiếp trên mọi màn hình."
-            }
+            "tb_autohide_ok" => "Auto-Hide đang bật: hiệu ứng áp dụng khi Taskbar hiện ra.",
+            "tb_autohide_std" => "Taskbar luôn hiện.",
 
-            "vol_section" => "Lăn chuột chỉnh âm lượng trên Taskbar",
-            "vol_enable" => "Bật chỉnh âm lượng bằng con lăn chuột",
-            "vol_enable_sub" => "Chỉ phản hồi khi con trỏ nằm trên Taskbar đang hiển thị thực sự.",
-            "vol_step" => "Bước nhảy mỗi nấc cuộn",
-            "vol_unmute" => "Tự động bỏ tắt tiếng khi cuộn tăng",
-            "vol_unmute_sub" => "Bỏ Mute ngay khi người dùng lăn chuột lên trên Taskbar.",
-            "vol_unhook" => "Tự gỡ hook chuột khi vào game",
-            "vol_unhook_sub" => "Gỡ hook chuột hoàn toàn khi Pause (0 micro-stutter).",
-            "tw_section" => "Shell Tweaks an toàn (Opt-in)",
-            "tw_enable" => "Kích hoạt nhóm Shell Tweaks",
-            "tw_enable_sub" => {
-                "Tắt mặc định. Không can thiệp bộ nhớ explorer.exe; luôn khôi phục trạng thái gốc khi thoát wisp."
-            }
-            "tw_smart_ah" => "Smart Auto-Hide theo cửa sổ Maximized",
-            "tw_smart_ah_sub" => {
-                "Tác động: Bật Auto-Hide khi có cửa sổ phóng to, tắt khi về Desktop. Khôi phục khi thoát."
-            }
-            "tw_hide_tb" => "Ẩn gọn thanh Taskbar",
-            "tw_hide_tb_sub" => {
-                "Tác động: Ẩn cửa sổ Shell_TrayWnd qua ShowWindow. Tự hiện lại sạch sẽ khi tắt hoặc thoát."
-            }
-            "tw_align" => "Căn lề biểu tượng Taskbar (Windows 11)",
-            "tw_align_sub" => {
-                "Tác động: Ghi khóa HKCU TaskbarAl (Giữ nguyên / Trái / Giữa). Khôi phục qua restore.toml khi thoát."
-            }
-            "tw_seconds" => "Hiện giây ở đồng hồ hệ thống",
-            "tw_seconds_sub" => {
-                "Tác động: Ghi khóa HKCU ShowSecondsInSystemClock (Giữ nguyên / Bật / Tắt). Khôi phục khi thoát."
-            }
-            "tri_system" => "Hệ thống",
+            "vol_section" => "Âm lượng",
+            "vol_enable" => "Lăn chuột trên Taskbar để chỉnh âm lượng",
+            "vol_step" => "Mỗi nấc cuộn",
+            "vol_unmute" => "Bỏ tắt tiếng khi cuộn lên",
+            "vol_unhook" => "Gỡ hook chuột khi chơi game",
+            "tw_section" => "Shell Tweaks",
+            "tw_enable" => "Bật Shell Tweaks",
+            "tw_enable_sub" => "Mọi thay đổi được hoàn tác khi thoát wisp.",
+            "tw_smart_ah" => "Tự ẩn Taskbar khi có cửa sổ phóng to",
+            "tw_hide_tb" => "Ẩn hẳn Taskbar",
+            "tw_align" => "Căn icon Taskbar",
+            "tw_seconds" => "Hiện giây trên đồng hồ",
+            "tri_system" => "Mặc định",
             "align_left" => "Trái",
             "align_center" => "Giữa",
 
-            "pr_enable" => "Bật tự động tạm dừng thông minh",
-            "pr_enable_sub" => {
-                "Khi Pause, dừng hoàn toàn vòng đọc video (GPU 0%) và gỡ hook chuột."
-            }
-            "pr_triggers" => "Điều kiện tự động Pause",
-            "pr_fullscreen" => "Ứng dụng / Game Fullscreen Exclusive",
-            "pr_borderless" => "Game Borderless Fullscreen",
-            "pr_maximized" => "Cửa sổ thường phóng to (Maximized)",
-            "pr_lock" => "Màn hình khóa (Win+L)",
-            "pr_display_off" => "Tắt màn hình / Ngủ",
-            "pr_battery" => "Chế độ Tiết kiệm pin (Battery Saver)",
-            "pr_tolerance" => "Sai số viền Borderless Fullscreen",
-            "pr_always_list" => "Luôn Pause khi ứng dụng sau ở foreground",
-            "pr_ignore_list" => "Bỏ qua (không bao giờ Pause)",
-            "pr_add_proc" => "+ Thêm tiến trình (.exe)",
-            "pr_input_hint" => "Nhập tên .exe rồi nhấn Enter (Esc để hủy)",
+            "pr_enable" => "Tự động tạm dừng",
+            "pr_triggers" => "Tạm dừng khi",
+            "pr_fullscreen" => "Game/app toàn màn hình",
+            "pr_borderless" => "Game borderless",
+            "pr_maximized" => "Có cửa sổ phóng to",
+            "pr_lock" => "Khóa máy",
+            "pr_display_off" => "Màn hình tắt",
+            "pr_battery" => "Bật tiết kiệm pin",
+            "pr_tolerance" => "Dung sai viền borderless",
+            "pr_always_list" => "Luôn tạm dừng vì các app này",
+            "pr_ignore_list" => "Không bao giờ tạm dừng vì",
+            "pr_add_proc" => "+ Thêm .exe",
+            "pr_input_hint" => "Nhập tên .exe, Enter để thêm, Esc để hủy",
 
             "sys_startup" => "Khởi động cùng Windows",
-            "sys_startup_sub" => {
-                "Tự chạy wisp.exe âm thầm ở khay hệ thống (chỉ ghi HKCU\\...\\Run, không cần Admin)."
-            }
-            "sys_language" => "Ngôn ngữ giao diện",
-            "sys_language_sub" => {
-                "Chuyển đổi trực tiếp giữa Tiếng Việt và English, lưu vào wisp.toml."
-            }
-            "sys_log_level" => "Mức ghi nhật ký (Log Level)",
-            "sys_actions" => "Công cụ & Quản trị Daemon",
+            "sys_language" => "Ngôn ngữ",
+            "lang_auto" => "Tự động",
+            "sys_logging" => "Ghi log ra file",
+            "sys_logging_sub" => "Có hiệu lực từ lần chạy wisp sau.",
+            "sys_actions" => "Công cụ",
+            "sys_config_path" => "Cấu hình",
             "btn_open_cfg" => "Mở thư mục cấu hình",
-            "btn_open_log" => "Mở tệp nhật ký",
+            "btn_open_log" => "Mở file log",
             "btn_reset" => "Khôi phục mặc định",
-            "btn_restart" => "Khởi động lại Daemon sạch",
-            "sys_arch_title" => "Kiến trúc hai tiến trình độc lập",
-            "sys_arch_body" => {
-                "wisp.exe chạy nền siêu nhẹ không kèm thư viện UI. Đóng cửa sổ wisp-ui.exe này sẽ giải phóng 100% RAM/GPU của giao diện cài đặt ngay lập tức."
-            }
-            "toast_applied" => "Đã áp dụng trực tiếp qua IPC",
-            "toast_saved_file" => "Đã lưu wisp.toml (daemon chưa chạy)",
-            "toast_restarted" => "Đang khởi động lại daemon sạch sẽ...",
-            "toast_reset" => "Đã khôi phục toàn bộ cài đặt mặc định",
+            "btn_restart" => "Khởi động lại wisp",
+            "toast_applied" => "Đã áp dụng",
+            "toast_saved_file" => "Đã lưu (wisp chưa chạy)",
+            "toast_restarted" => "Đang khởi động lại wisp…",
+            "toast_reset" => "Đã khôi phục mặc định",
             _ => "",
         },
         UiLanguage::En => match key {
-            "daemon_connected" => "Daemon connected",
-            "daemon_offline" => "Offline (file mode)",
-            "status_running" => "Active",
+            "daemon_connected" => "Connected to wisp",
+            "daemon_offline" => "wisp isn't running",
+            "status_running" => "Running",
             "status_paused" => "Paused",
             "btn_pause" => "Pause",
             "btn_resume" => "Resume",
             "pause_reason_prefix" => "Reason:",
-            "active_desc" => {
-                "Zero-copy GPU wallpaper and active desktop engines are running normally."
-            }
-            "sec_telemetry" => "Background Daemon Telemetry (wisp.exe)",
-            "sec_modules" => "Quick Module Controls",
-            "metric_cpu" => "Daemon CPU",
-            "metric_ram" => "RAM (WS)",
-            "metric_fps" => "Live FPS",
-            "metric_autohide" => "Auto-Hide",
-            "metric_hook" => "Mouse Hook",
+            "uptime" => "Up",
+            "active_desc" => "All modules are running.",
+            "sec_telemetry" => "Resources",
+            "sec_modules" => "Modules",
+            "metric_cpu" => "CPU",
+            "metric_ram" => "RAM",
+            "metric_fps" => "FPS",
+            "metric_autohide" => "Auto-hide",
+            "metric_hook" => "Mouse hook",
             "state_on" => "On",
             "state_off" => "Off",
-            "state_attached" => "Active",
-            "state_unhooked" => "Unhooked",
-            "mod_wallpaper" => "GPU Live Wallpaper",
-            "mod_wallpaper_desc" => "Hardware NV12 decode, zero audio",
-            "mod_taskbar" => "Taskbar Styling",
-            "mod_taskbar_desc" => "Context-aware backdrop, 0% idle CPU",
-            "mod_volume" => "Scroll-to-Volume",
-            "mod_volume_desc" => "Taskbar wheel control, unhooks in games",
-            "mod_tweaks" => "Safe Shell Tweaks",
-            "mod_tweaks_desc" => "Opt-in only, cleanly restored on exit",
+            "state_attached" => "Attached",
+            "state_unhooked" => "Removed",
+            "mod_wallpaper" => "Live wallpaper",
+            "mod_taskbar" => "Taskbar effects",
+            "mod_volume" => "Scroll to change volume",
+            "mod_tweaks" => "Shell tweaks",
 
-            "wp_monitors" => "Target Monitor",
-            "wp_all_monitors" => "All Monitors",
-            "wp_add_video" => "+ Add Video",
-            "wp_add_folder" => "+ Add Folder",
-            "wp_clear_override" => "Use Global",
-            "wp_scale_mode" => "Scale Mode",
-            "wp_fps_limit" => "FPS Limit",
+            "wp_monitors" => "Monitor",
+            "wp_library" => "Library",
+            "wp_all_monitors" => "All monitors",
+            "wp_add_video" => "+ Add video",
+            "wp_add_folder" => "+ Add folder",
+            "wp_clear_override" => "Use global",
+            "wp_scale_mode" => "Scaling",
+            "wp_fps_limit" => "FPS limit",
             "wp_fps_native" => "Native",
-            "wp_drop_hint" => "Drop videos (.mp4, .mkv, .webm) into this window",
-            "wp_empty_title" => "No wallpapers in your library yet",
-            "wp_empty_sub" => {
-                "Add a video file or folder; thumbnails are extracted once via Media Foundation and cached to disk."
-            }
-            "wp_active_badge" => "Active",
+            "wp_drop_hint" => "Drop videos onto this window",
+            "wp_empty_title" => "Your library is empty",
+            "wp_empty_sub" => "Add a video or drop one here.",
+            "wp_active_badge" => "Playing",
 
-            "tb_enable" => "Enable Taskbar Appearance Engine",
-            "tb_enable_sub" => "Event-driven per-state backdrop styling with zero polling.",
-            "tb_hide_border" => "Hide top Taskbar border",
-            "tb_hide_border_sub" => "Removes the 1px hairline border above the Windows 11 Taskbar.",
-            "tb_context" => "Desktop Context",
-            "tb_style" => "Backdrop Style",
-            "tb_color_tint" => "Tint Color & Opacity",
+            "tb_enable" => "Taskbar effects",
+            "tb_hide_border" => "Hide top border",
+            "tb_context" => "Context",
+            "tb_style" => "Effect",
+            "tb_color_tint" => "Tint",
             "tb_opacity" => "Opacity",
-            "tb_preview" => "Live Visual Preview",
-            "tb_shape_section" => "Taskbar Shape (RoundedTB-style)",
-            "tb_shape" => "Rounded corners & margins",
-            "tb_shape_sub" => "Floating, rounded taskbar; the margin gap is click-through.",
-            "tb_shape_dynamic" => "Dock mode (Dynamic)",
-            "tb_shape_dynamic_sub" => "Shrinks to fit icons; cleanest with Normal/Clear styles.",
-            "tb_shape_tray" => "Show system tray",
-            "tb_shape_tray_sub" => "In dock mode, keeps tray & clock as their own island.",
-            "tb_shape_fill" => "Fill when maximized",
-            "tb_shape_fill_sub" => "Restores the full taskbar while a window is maximized.",
+            "tb_preview" => "Preview",
+            "tb_shape_section" => "Taskbar shape",
+            "tb_shape" => "Rounded & floating",
+            "tb_shape_dynamic" => "Dock mode",
+            "tb_shape_tray" => "Keep system tray",
+            "tb_shape_fill" => "Full width when maximized",
             "tb_shape_radius" => "Corner radius",
             "tb_shape_margin" => "Margin",
-            "tb_autohide_ok" => {
-                "Windows Auto-Hide is ON — wisp only styles the Taskbar when revealed and never steals focus."
-            }
-            "tb_autohide_std" => {
-                "Standard docked Taskbar — effects apply directly across all displays."
-            }
+            "tb_autohide_ok" => "Auto-hide is on: effects apply when the taskbar slides in.",
+            "tb_autohide_std" => "Taskbar always visible.",
 
-            "vol_section" => "Taskbar Scroll-to-Volume",
-            "vol_enable" => "Enable Taskbar scroll volume",
-            "vol_enable_sub" => "Only intercepts wheel ticks over a genuinely visible Taskbar.",
-            "vol_step" => "Volume step per notch",
-            "vol_unmute" => "Unmute on scroll up",
-            "vol_unmute_sub" => "Automatically clears mute when scrolling volume upward.",
-            "vol_unhook" => "Unhook mouse during games",
-            "vol_unhook_sub" => {
-                "Calls UnhookWindowsHookEx while paused for guaranteed 0 micro-stutter."
-            }
-            "tw_section" => "Safe Shell Tweaks (Opt-in)",
-            "tw_enable" => "Enable Shell Tweaks module",
-            "tw_enable_sub" => {
-                "Disabled by default. Never patches explorer.exe memory; restores original state on exit."
-            }
-            "tw_smart_ah" => "Smart Auto-Hide on Maximized windows",
-            "tw_smart_ah_sub" => {
-                "Impact: Enables Auto-Hide while a window is maximized, restores on Desktop and exit."
-            }
-            "tw_hide_tb" => "Hide Taskbar window",
-            "tw_hide_tb_sub" => {
-                "Impact: Hides Shell_TrayWnd via ShowWindow. Cleanly re-shown when disabled or on exit."
-            }
-            "tw_align" => "Taskbar Alignment (Windows 11)",
-            "tw_align_sub" => {
-                "Impact: Sets HKCU TaskbarAl (System / Left / Center). Reverted via restore.toml on exit."
-            }
-            "tw_seconds" => "Show seconds in system clock",
-            "tw_seconds_sub" => {
-                "Impact: Sets HKCU ShowSecondsInSystemClock (System / On / Off). Reverted on exit."
-            }
-            "tri_system" => "System",
+            "vol_section" => "Volume",
+            "vol_enable" => "Scroll on the taskbar to change volume",
+            "vol_step" => "Step per notch",
+            "vol_unmute" => "Unmute when scrolling up",
+            "vol_unhook" => "Remove mouse hook in games",
+            "tw_section" => "Shell tweaks",
+            "tw_enable" => "Enable shell tweaks",
+            "tw_enable_sub" => "Everything is undone when wisp exits.",
+            "tw_smart_ah" => "Auto-hide taskbar when a window is maximized",
+            "tw_hide_tb" => "Hide the taskbar",
+            "tw_align" => "Taskbar alignment",
+            "tw_seconds" => "Show seconds on the clock",
+            "tri_system" => "Default",
             "align_left" => "Left",
             "align_center" => "Center",
 
-            "pr_enable" => "Enable smart auto-pause",
-            "pr_enable_sub" => {
-                "Halts video decoding (0% GPU) and unhooks mouse input while paused."
-            }
-            "pr_triggers" => "Pause Conditions",
-            "pr_fullscreen" => "Fullscreen Exclusive apps & games",
-            "pr_borderless" => "Borderless Fullscreen games",
-            "pr_maximized" => "Standard Maximized desktop windows",
-            "pr_lock" => "Lock Screen (Win+L)",
-            "pr_display_off" => "Display Powered Off / Sleep",
-            "pr_battery" => "Windows Battery Saver",
+            "pr_enable" => "Auto-pause",
+            "pr_triggers" => "Pause when",
+            "pr_fullscreen" => "Fullscreen game or app",
+            "pr_borderless" => "Borderless game",
+            "pr_maximized" => "A window is maximized",
+            "pr_lock" => "PC is locked",
+            "pr_display_off" => "Display is off",
+            "pr_battery" => "Battery saver is on",
             "pr_tolerance" => "Borderless edge tolerance",
-            "pr_always_list" => "Always pause when foreground",
-            "pr_ignore_list" => "Ignore processes (never pause)",
-            "pr_add_proc" => "+ Add Process (.exe)",
-            "pr_input_hint" => "Type process.exe and press Enter (Esc to cancel)",
+            "pr_always_list" => "Always pause for these apps",
+            "pr_ignore_list" => "Never pause for these apps",
+            "pr_add_proc" => "+ Add .exe",
+            "pr_input_hint" => "Type a .exe name, Enter to add, Esc to cancel",
 
             "sys_startup" => "Start with Windows",
-            "sys_startup_sub" => {
-                "Launches wisp.exe silently in the tray (HKCU\\...\\Run only, no Admin needed)."
-            }
-            "sys_language" => "Interface Language",
-            "sys_language_sub" => {
-                "Switch immediately between Vietnamese and English, persisted to wisp.toml."
-            }
-            "sys_log_level" => "Diagnostic Log Level",
-            "sys_actions" => "Maintenance & Daemon Controls",
-            "btn_open_cfg" => "Open Config Folder",
-            "btn_open_log" => "Open Log File",
-            "btn_reset" => "Restore Defaults",
-            "btn_restart" => "Restart Daemon Cleanly",
-            "sys_arch_title" => "Strict Two-Process Architecture",
-            "sys_arch_body" => {
-                "wisp.exe runs headless with zero GUI framework weight. Closing this wisp-ui.exe window immediately frees 100% of settings UI memory and GPU resources."
-            }
-            "toast_applied" => "Applied live via Named Pipe IPC",
-            "toast_saved_file" => "Saved wisp.toml (daemon offline)",
-            "toast_restarted" => "Restarting daemon cleanly...",
-            "toast_reset" => "Restored all default settings",
+            "sys_language" => "Language",
+            "lang_auto" => "Auto",
+            "sys_logging" => "Write a log file",
+            "sys_logging_sub" => "Takes effect next time wisp starts.",
+            "sys_actions" => "Tools",
+            "sys_config_path" => "Config",
+            "btn_open_cfg" => "Open config folder",
+            "btn_open_log" => "Open log file",
+            "btn_reset" => "Restore defaults",
+            "btn_restart" => "Restart wisp",
+            "toast_applied" => "Applied",
+            "toast_saved_file" => "Saved (wisp isn't running)",
+            "toast_restarted" => "Restarting wisp…",
+            "toast_reset" => "Defaults restored",
             _ => "",
         },
     }
@@ -428,23 +300,31 @@ pub const fn context_label(lang: UiLanguage, ctx: TaskbarContext) -> &'static st
 }
 
 #[must_use]
-pub const fn style_label(style: TaskbarStyle) -> &'static str {
-    match style {
-        TaskbarStyle::Clear => "Clear",
-        TaskbarStyle::Blur => "Blur",
-        TaskbarStyle::Acrylic => "Acrylic",
-        TaskbarStyle::Opaque => "Opaque",
-        TaskbarStyle::Normal => "Normal",
+pub const fn style_label(lang: UiLanguage, style: TaskbarStyle) -> &'static str {
+    match (lang, style) {
+        (UiLanguage::Vi, TaskbarStyle::Clear) => "Trong suốt",
+        (UiLanguage::Vi, TaskbarStyle::Blur) => "Làm mờ",
+        (UiLanguage::Vi, TaskbarStyle::Opaque) => "Màu đặc",
+        (UiLanguage::Vi, TaskbarStyle::Normal) => "Mặc định",
+        (_, TaskbarStyle::Acrylic) => "Acrylic",
+        (UiLanguage::En, TaskbarStyle::Clear) => "Clear",
+        (UiLanguage::En, TaskbarStyle::Blur) => "Blur",
+        (UiLanguage::En, TaskbarStyle::Opaque) => "Opaque",
+        (UiLanguage::En, TaskbarStyle::Normal) => "Default",
     }
 }
 
 #[must_use]
-pub const fn scale_label(mode: ScaleMode) -> &'static str {
-    match mode {
-        ScaleMode::Fill => "Fill",
-        ScaleMode::Fit => "Fit",
-        ScaleMode::Center => "Center",
-        ScaleMode::Stretch => "Stretch",
+pub const fn scale_label(lang: UiLanguage, mode: ScaleMode) -> &'static str {
+    match (lang, mode) {
+        (UiLanguage::Vi, ScaleMode::Fill) => "Lấp đầy",
+        (UiLanguage::Vi, ScaleMode::Fit) => "Vừa khít",
+        (UiLanguage::Vi, ScaleMode::Center) => "Căn giữa",
+        (UiLanguage::Vi, ScaleMode::Stretch) => "Kéo giãn",
+        (UiLanguage::En, ScaleMode::Fill) => "Fill",
+        (UiLanguage::En, ScaleMode::Fit) => "Fit",
+        (UiLanguage::En, ScaleMode::Center) => "Center",
+        (UiLanguage::En, ScaleMode::Stretch) => "Stretch",
     }
 }
 

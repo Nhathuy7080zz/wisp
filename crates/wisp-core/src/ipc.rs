@@ -10,6 +10,10 @@ use crate::WispConfig;
 /// Named Pipe endpoint hosted by `wisp.exe` for live configuration and telemetry queries.
 pub const PIPE_NAME: &str = r"\\.\pipe\wisp-daemon-v1";
 
+/// Window class of the `wisp-ui.exe` settings window (the daemon focuses it instead of starting a
+/// second copy).
+pub const UI_WINDOW_CLASS: &str = "WispFluentControlCenter";
+
 /// Maximum permitted IPC message payload size (256 KiB).
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 

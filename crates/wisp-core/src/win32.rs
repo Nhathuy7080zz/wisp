@@ -1,4 +1,6 @@
+use crate::config::UiLanguage;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{COINIT, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
@@ -8,6 +10,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, HHOOK, HICON, HMENU, UnhookWindowsHookEx,
 };
 
+/// Primary language id of `LANG_VIETNAMESE` (`winnt.h`).
+const LANG_VIETNAMESE: u16 = 0x2A;
+
 /// Enables `PerMonitorV2` DPI awareness for the calling process.
 /// Must be invoked at the very start of `main()` before creating any window or querying `GetWindowRect`
 /// so Win32 window rects match physical `MSLLHOOKSTRUCT.pt` screen coordinates at all DPI scales.
@@ -15,6 +20,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub fn enable_per_monitor_dpi_awareness() -> bool {
     // SAFETY: Process-wide DPI awareness context setting; safe to call once at process startup.
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }.is_ok()
+}
+
+/// The Windows display language as a UI language: Vietnamese when Windows itself is displayed in
+/// Vietnamese, English for anything else. This is the language chosen under Settings > Time &
+/// language > Windows display language, not the first entry of the preferred-languages list.
+#[must_use]
+pub fn system_ui_language() -> UiLanguage {
+    // SAFETY: No arguments; returns the LANGID of the user's display language.
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    if langid & 0x3FF == LANG_VIETNAMESE {
+        UiLanguage::Vi
+    } else {
+        UiLanguage::En
+    }
 }
 
 /// Encodes a Rust `&str` into a NUL-terminated UTF-16 buffer for Win32 `W` APIs.

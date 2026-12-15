@@ -11,17 +11,20 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_USERDATA, GetMessageW,
-    GetWindowLongPtrW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetWindowLongPtrW, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_POWERBROADCAST, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
+    AllowSetForegroundWindow, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+    FindWindowW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, IsIconic, KillTimer, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_APP, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_POWERBROADCAST, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
-use wisp_core::ipc::{DaemonStatus, IpcRequest, IpcResponse, MonitorStatusInfo};
+use wisp_core::ipc::{DaemonStatus, IpcRequest, IpcResponse, MonitorStatusInfo, UI_WINDOW_CLASS};
 use wisp_core::win32::{OwnedHwnd, wide_null};
-use wisp_core::{PauseReason, PauseState, WispConfig};
+use wisp_core::{PauseReason, PauseState, UiLanguage, WispConfig};
 use wisp_pause::PauseMonitor;
 use wisp_taskbar::TaskbarEngine;
 use wisp_tweaks::TweaksEngine;
@@ -32,7 +35,10 @@ use crate::diagnostics::{ResourceSnapshot, TelemetrySampler, query_taskbar_autoh
 use crate::ipc_server::IpcServer;
 use crate::logging;
 use crate::startup::sync_start_with_windows;
-use crate::tray::{CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayIcon};
+use crate::tray::{
+    CMD_EXIT, CMD_OPEN_SETTINGS, CMD_RELOAD_CONFIG, CMD_TOGGLE_PAUSE, TrayClickTracker, TrayIcon,
+    show_context_menu,
+};
 use crate::watcher::ConfigWatcher;
 
 const WINDOW_CLASS: &str = "WispDaemonControllerWindow";
@@ -42,6 +48,8 @@ pub const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 2;
 pub const WM_APP_QUIT: u32 = WM_APP + 3;
 pub const WM_APP_PAUSE_CHANGED: u32 = WM_APP + 4;
 pub const WM_APP_IPC: u32 = WM_APP + 5;
+/// Timer that turns a tray left click into "toggle pause" once no double click followed it.
+const TRAY_CLICK_TIMER: usize = 1;
 
 /// Runtime options passed from CLI.
 #[derive(Debug, Clone)]
@@ -49,11 +57,17 @@ pub struct DaemonOptions {
     pub config_path: PathBuf,
     pub smoke_test: bool,
     pub soak_test: bool,
+    /// `--log` / `--debug` from the command line, kept across a restart requested by Settings.
+    pub log_flag: Option<&'static str>,
 }
 
 struct ControllerState {
     config_path: PathBuf,
+    log_flag: Option<&'static str>,
     config: WispConfig,
+    /// Tray menu / tooltip language (`general.language` resolved against Windows).
+    lang: UiLanguage,
+    tray_clicks: TrayClickTracker,
     pause_state: PauseState,
     manual_paused: bool,
     pending_pause_state: Arc<Mutex<Option<PauseState>>>,
@@ -69,13 +83,6 @@ struct ControllerState {
 }
 
 impl ControllerState {
-    fn tooltip(&self) -> String {
-        match &self.pause_state {
-            PauseState::Running => "wisp — Running".to_string(),
-            PauseState::Paused(reason) => format!("wisp — Paused ({reason})"),
-        }
-    }
-
     fn apply_pause_state(&mut self, next: PauseState) {
         if self.pause_state == next {
             return;
@@ -90,7 +97,7 @@ impl ControllerState {
             wallpaper.set_paused(is_paused);
         }
         if let Some(tray) = &self.tray {
-            tray.update_tooltip(&self.tooltip());
+            tray.refresh(self.lang, &self.pause_state);
         }
     }
 
@@ -133,6 +140,12 @@ impl ControllerState {
         }
         if let Some(tweaks) = &mut self.tweaks_engine {
             tweaks.update_config(new_cfg.tweaks.clone());
+        }
+        if new_cfg.general.language != self.config.general.language {
+            self.lang = new_cfg.general.language.resolve();
+            if let Some(tray) = &self.tray {
+                tray.refresh(self.lang, &self.pause_state);
+            }
         }
         self.config = new_cfg;
     }
@@ -291,6 +304,7 @@ impl ControllerState {
                         .arg(&self.config_path)
                         .arg("--wait-pid")
                         .arg(cur_pid)
+                        .args(self.log_flag)
                         .creation_flags(CREATE_NO_WINDOW)
                         .spawn()
                     {
@@ -320,17 +334,29 @@ impl ControllerState {
         }
     }
 
-    fn spawn_settings_ui(&self) {
+    /// Brings an open settings window to the front, or starts `wisp-ui.exe`.
+    fn open_settings_ui(&self) {
+        let class = wide_null(UI_WINDOW_CLASS);
+        // SAFETY: `class` is NUL-terminated; a null window name matches any title.
+        if let Ok(existing) = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) } {
+            // SAFETY: `existing` is a live top-level window owned by wisp-ui. A tray click gives
+            // this process the right to move another window to the foreground.
+            unsafe {
+                if IsIconic(existing).as_bool() {
+                    let _ = ShowWindow(existing, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(existing);
+            }
+            return;
+        }
+
         let ui_exe = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("wisp-ui.exe")))
             .unwrap_or_else(|| PathBuf::from("wisp-ui.exe"));
 
         if !ui_exe.exists() {
-            warn!(
-                "settings UI binary '{}' not found; opening config file directly",
-                ui_exe.display()
-            );
+            warn!("settings UI binary '{}' not found", ui_exe.display());
             return;
         }
 
@@ -340,7 +366,11 @@ impl ControllerState {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
         {
-            Ok(child) => info!("launched settings UI (pid={})", child.id()),
+            Ok(child) => {
+                // SAFETY: Passes our foreground right (from the tray click) to the new UI process.
+                let _ = unsafe { AllowSetForegroundWindow(child.id()) };
+                info!("launched settings UI (pid={})", child.id());
+            }
             Err(err) => error!("failed to launch '{}': {err}", ui_exe.display()),
         }
     }
@@ -487,6 +517,9 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
 
     let state = Box::new(RefCell::new(ControllerState {
         config_path: options.config_path.clone(),
+        log_flag: options.log_flag,
+        lang: initial_config.general.language.resolve(),
+        tray_clicks: TrayClickTracker::default(),
         config: initial_config,
         pause_state: effective_pause,
         manual_paused: initial_manual,
@@ -510,8 +543,7 @@ pub fn run_daemon(options: &DaemonOptions, initial_config: WispConfig) -> Result
     {
         // SAFETY: `state_ptr` is uniquely owned by this thread while installing the tray icon.
         let mut st = unsafe { &*state_ptr }.borrow_mut();
-        let tooltip = st.tooltip();
-        let tray = TrayIcon::new(hwnd.raw(), WM_APP_TRAY, &tooltip)?;
+        let tray = TrayIcon::new(hwnd.raw(), WM_APP_TRAY, st.lang, &st.pause_state)?;
         st.tray = Some(tray);
     }
 
@@ -625,9 +657,9 @@ unsafe extern "system" fn controller_wnd_proc(
                 "TaskbarCreated received (explorer.exe restarted); restoring tray & taskbar engines"
             );
             let mut st = cell.borrow_mut();
-            let tooltip = st.tooltip();
+            let (lang, pause_state) = (st.lang, st.pause_state.clone());
             if let Some(tray) = &mut st.tray {
-                tray.add(&tooltip);
+                tray.add(lang, &pause_state);
             }
             if let Some(taskbar) = &st.taskbar_engine {
                 taskbar.notify_shell_refresh();
@@ -646,14 +678,42 @@ unsafe extern "system" fn controller_wnd_proc(
 
         match msg {
             WM_APP_TRAY => {
-                let event = (lparam.0 & 0xFFFF) as u32;
-                if event == WM_RBUTTONUP {
-                    let pause_state = cell.borrow().pause_state.clone();
-                    if let Some(tray) = &cell.borrow().tray {
-                        let _ = tray.show_context_menu(&pause_state);
+                match (lparam.0 & 0xFFFF) as u32 {
+                    WM_RBUTTONUP => {
+                        // Copy what the menu needs first: its modal loop dispatches other
+                        // messages (IPC, pause changes) that borrow the state mutably.
+                        let (lang, pause_state) = {
+                            let st = cell.borrow();
+                            (st.lang, st.pause_state.clone())
+                        };
+                        let _ = show_context_menu(hwnd, lang, &pause_state);
                     }
-                } else if event == WM_LBUTTONDBLCLK {
-                    cell.borrow_mut().toggle_manual_pause();
+                    WM_LBUTTONDOWN => cell.borrow_mut().tray_clicks.on_button_down(),
+                    WM_LBUTTONUP => {
+                        if cell.borrow_mut().tray_clicks.on_button_up() {
+                            // SAFETY: `hwnd` is our live controller window; re-arming replaces
+                            // the pending timer with the same id.
+                            unsafe {
+                                SetTimer(Some(hwnd), TRAY_CLICK_TIMER, GetDoubleClickTime(), None)
+                            };
+                        }
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        cell.borrow_mut().tray_clicks.on_double_click();
+                        // SAFETY: Cancels the pending single-click timer on our own window.
+                        let _ = unsafe { KillTimer(Some(hwnd), TRAY_CLICK_TIMER) };
+                        cell.borrow().open_settings_ui();
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == TRAY_CLICK_TIMER => {
+                // SAFETY: One-shot use of our own timer id on our own window.
+                let _ = unsafe { KillTimer(Some(hwnd), TRAY_CLICK_TIMER) };
+                let mut st = cell.borrow_mut();
+                if st.tray_clicks.on_timer() {
+                    st.toggle_manual_pause();
                 }
                 return LRESULT(0);
             }
@@ -707,7 +767,7 @@ unsafe extern "system" fn controller_wnd_proc(
                 match cmd_id {
                     CMD_TOGGLE_PAUSE => cell.borrow_mut().toggle_manual_pause(),
                     CMD_RELOAD_CONFIG => cell.borrow_mut().reload_config(),
-                    CMD_OPEN_SETTINGS => cell.borrow().spawn_settings_ui(),
+                    CMD_OPEN_SETTINGS => cell.borrow().open_settings_ui(),
                     CMD_EXIT => {
                         // SAFETY: Terminates the daemon message loop cleanly.
                         unsafe { PostQuitMessage(0) };

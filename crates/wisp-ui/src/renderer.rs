@@ -38,24 +38,32 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{Interface, PCWSTR};
 use wisp_core::win32::wide_null;
-use wisp_core::{RgbaColor, ScaleMode, TaskbarAlignment, TaskbarStyle, UiLanguage};
+use wisp_core::{LanguagePref, RgbaColor, ScaleMode, TaskbarAlignment, TaskbarStyle};
 
 use crate::app::{
     DipRect, HitRegion, ProcessListTarget, SHAPE_MARGIN_SLIDER_MAX, SHAPE_RADIUS_SLIDER_MAX,
     SliderKind, UiAction, UiState,
 };
 use crate::i18n::{
-    Screen, TaskbarContext, alignment_label, context_label, nav_label, scale_label,
-    screen_subtitle, style_label, t,
+    Screen, TaskbarContext, alignment_label, context_label, nav_label, scale_label, style_label, t,
 };
 use crate::theme::{
     ACCENT, ACCENT_HOVER, ACCENT_SUBTLE, BG_CARD, BG_CARD_HOVER, BG_INPUT, BG_NAV_ACTIVE,
     BG_NAV_RAIL, BG_SHELL_MICA, BG_SHELL_OPAQUE, BG_SUBTLE, BG_SUBTLE_HOVER, BORDER_ACCENT,
     BORDER_HAIRLINE, BORDER_STRONG, CARD_GAP, CARD_RADIUS, CONTENT_PAD_X, CONTENT_PAD_Y,
     CTRL_RADIUS, DANGER, DANGER_BG, NAV_WIDTH, SUCCESS, SUCCESS_BG, TASKBAR_SWATCHES, TEXT_MUTED,
-    TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, WARNING_BG, rgb, rgba,
+    TEXT_ON_ACCENT, TEXT_PRIMARY, TEXT_SECONDARY, WARNING, rgb, rgba,
 };
 use crate::thumbnails::{save_bgra_png, thumbnail_cache_path};
+
+/// Height of a settings row holding only a label and its control.
+const ROW_H: f32 = 56.0;
+/// Height of a settings row with a label plus one short helper line.
+const ROW_SUB_H: f32 = 64.0;
+/// Extra space above a section heading, on top of the card gap.
+const SECTION_GAP: f32 = 12.0;
+/// Distance from a section heading's top to the first card under it.
+const HEADING_STEP: f32 = 30.0;
 
 pub struct Typography {
     pub brand: IDWriteTextFormat,
@@ -67,6 +75,7 @@ pub struct Typography {
     pub body_wrap: IDWriteTextFormat,
     pub micro: IDWriteTextFormat,
     pub micro_center: IDWriteTextFormat,
+    pub micro_right: IDWriteTextFormat,
     pub mono: IDWriteTextFormat,
     pub mono_lg: IDWriteTextFormat,
     pub mono_right: IDWriteTextFormat,
@@ -192,6 +201,14 @@ impl Typography {
                 11.0,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                false,
+            )?,
+            micro_right: make(
+                ui,
+                11.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
                 DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
                 false,
             )?,
@@ -840,14 +857,7 @@ fn draw_page_header(
         DipRect::xywh(x, y, w, 30.0),
         TEXT_PRIMARY,
     );
-    draw_text(
-        rt,
-        screen_subtitle(lang, state.screen),
-        &typo.body,
-        DipRect::xywh(x, y + 30.0, w, 20.0),
-        TEXT_SECONDARY,
-    );
-    y + 64.0
+    y + 48.0
 }
 
 // ---------- Screen 1: Dashboard ----------
@@ -874,19 +884,13 @@ fn draw_dashboard(
     let hero = DipRect::xywh(x, y, w, 92.0);
     draw_card(rt, hero, false);
 
-    let (pill_bg, status_dot, title) = if paused {
-        (WARNING_BG, WARNING, t(lang, "status_paused"))
+    let (status_dot, title) = if paused {
+        (WARNING, t(lang, "status_paused"))
     } else {
-        (SUCCESS_BG, SUCCESS, t(lang, "status_running"))
+        (SUCCESS, t(lang, "status_running"))
     };
-
-    fill_rounded(
-        rt,
-        DipRect::xywh(hero.left + 18.0, hero.top + 18.0, 10.0, 56.0),
-        5.0,
-        pill_bg,
-    );
-    fill_circle(rt, hero.left + 23.0, hero.top + 46.0, 4.5, status_dot);
+    // Status dot leads the title line.
+    fill_circle(rt, hero.left + 24.0, hero.top + 29.0, 4.5, status_dot);
 
     draw_text(
         rt,
@@ -908,8 +912,11 @@ fn draw_dashboard(
     );
     if let Some(st) = &state.status {
         let meta = format!(
-            "PID {}  •  {}s uptime  •  v{}",
-            st.pid, st.uptime_secs, st.version
+            "PID {}  •  {} {}  •  v{}",
+            st.pid,
+            t(lang, "uptime"),
+            format_uptime(st.uptime_secs),
+            st.version
         );
         draw_text(
             rt,
@@ -932,7 +939,7 @@ fn draw_dashboard(
         rect: cta_rect,
         action: cta_action,
     });
-    y += 108.0;
+    y += 92.0 + CARD_GAP + SECTION_GAP;
 
     // 2. Telemetry Strip (5 tabular monospace cards)
     draw_text(
@@ -1013,7 +1020,7 @@ fn draw_dashboard(
             *val_color,
         );
     }
-    y += 92.0;
+    y += 74.0 + CARD_GAP + SECTION_GAP;
 
     // 3. Quick Module Controls (2x2 Grid)
     draw_text(
@@ -1028,33 +1035,29 @@ fn draw_dashboard(
     let modules = [
         (
             t(lang, "mod_wallpaper"),
-            t(lang, "mod_wallpaper_desc"),
             state.config.wallpaper.enabled,
             UiAction::ToggleWallpaper,
         ),
         (
             t(lang, "mod_taskbar"),
-            t(lang, "mod_taskbar_desc"),
             state.config.taskbar.enabled,
             UiAction::ToggleTaskbar,
         ),
         (
             t(lang, "mod_volume"),
-            t(lang, "mod_volume_desc"),
             state.config.volume.enabled,
             UiAction::ToggleVolume,
         ),
         (
             t(lang, "mod_tweaks"),
-            t(lang, "mod_tweaks_desc"),
             state.config.tweaks.enabled,
             UiAction::ToggleTweaks,
         ),
     ];
 
     let mod_w = (w - CARD_GAP) * 0.5;
-    let mod_h = 74.0;
-    for (idx, (title_m, desc_m, enabled, action)) in modules.into_iter().enumerate() {
+    let mod_h = ROW_H;
+    for (idx, (title_m, enabled, action)) in modules.into_iter().enumerate() {
         let col = (idx % 2) as f32;
         let row = (idx / 2) as f32;
         let r = DipRect::xywh(
@@ -1064,22 +1067,7 @@ fn draw_dashboard(
             mod_h,
         );
         let is_hover = hovered == Some(&action);
-        draw_card(rt, r, is_hover);
-        draw_text(
-            rt,
-            title_m,
-            &typo.label,
-            DipRect::xywh(r.left + 16.0, r.top + 16.0, r.width() - 80.0, 20.0),
-            TEXT_PRIMARY,
-        );
-        draw_text(
-            rt,
-            desc_m,
-            &typo.body,
-            DipRect::xywh(r.left + 16.0, r.top + 39.0, r.width() - 80.0, 18.0),
-            TEXT_SECONDARY,
-        );
-        draw_toggle(rt, r.right - 58.0, r.top + 26.0, enabled, true);
+        draw_toggle_card(rt, typo, r, title_m, "", enabled, true, is_hover);
         hits.push(HitRegion { rect: r, action });
     }
     y + 2.0 * (mod_h + CARD_GAP)
@@ -1130,7 +1118,13 @@ fn draw_wallpapers(
 
     if let Some(st) = &state.status {
         for mon in &st.monitors {
-            let label = format!("Monitor {} ({}×{})", mon.index + 1, mon.width, mon.height);
+            let label = format!(
+                "{} {} ({}×{})",
+                t(lang, "wp_monitors"),
+                mon.index + 1,
+                mon.width,
+                mon.height
+            );
             let mw = 172.0;
             if mx + mw > x + w {
                 break;
@@ -1177,11 +1171,11 @@ fn draw_wallpapers(
     }
     y += 44.0;
 
-    // 2. Controls Bar (ScaleMode + FPS Limit + Add Video/Folder actions)
+    // 2. Controls Bar (ScaleMode + FPS Limit)
     let ctrl_card = DipRect::xywh(x, y, w, 104.0);
     draw_card(rt, ctrl_card, false);
 
-    // Row 1 inside card: Scale Mode + Add buttons
+    // Row 1 inside card: Scale Mode
     draw_text(
         rt,
         t(lang, "wp_scale_mode"),
@@ -1204,7 +1198,7 @@ fn draw_wallpapers(
             rt,
             typo,
             r,
-            scale_label(sc),
+            scale_label(lang, sc),
             active_scale == sc,
             hovered == Some(&act),
         );
@@ -1214,35 +1208,6 @@ fn draw_wallpapers(
         });
         sx += 80.0;
     }
-
-    // Add Video / Add Folder buttons on right
-    let add_folder_r = DipRect::xywh(ctrl_card.right - 134.0, ctrl_card.top + 14.0, 118.0, 30.0);
-    let add_folder_act = UiAction::AddVideoFolder;
-    draw_secondary_button(
-        rt,
-        typo,
-        add_folder_r,
-        t(lang, "wp_add_folder"),
-        hovered == Some(&add_folder_act),
-    );
-    hits.push(HitRegion {
-        rect: add_folder_r,
-        action: add_folder_act,
-    });
-
-    let add_vid_r = DipRect::xywh(add_folder_r.left - 126.0, ctrl_card.top + 14.0, 118.0, 30.0);
-    let add_vid_act = UiAction::AddVideoFile;
-    draw_primary_button(
-        rt,
-        typo,
-        add_vid_r,
-        t(lang, "wp_add_video"),
-        hovered == Some(&add_vid_act),
-    );
-    hits.push(HitRegion {
-        rect: add_vid_r,
-        action: add_vid_act,
-    });
 
     // Row 2 inside card: FPS Limit
     draw_text(
@@ -1277,19 +1242,50 @@ fn draw_wallpapers(
         fx += 80.0;
     }
 
+    y += 104.0 + CARD_GAP + SECTION_GAP;
+
+    // Library heading: add actions on the right, drop hint just before them.
+    draw_text(
+        rt,
+        t(lang, "wp_library"),
+        &typo.section,
+        DipRect::xywh(x, y, w, 30.0),
+        TEXT_PRIMARY,
+    );
+    let add_folder_r = DipRect::xywh(x + w - 118.0, y, 118.0, 30.0);
+    let add_folder_act = UiAction::AddVideoFolder;
+    draw_secondary_button(
+        rt,
+        typo,
+        add_folder_r,
+        t(lang, "wp_add_folder"),
+        hovered == Some(&add_folder_act),
+    );
+    hits.push(HitRegion {
+        rect: add_folder_r,
+        action: add_folder_act,
+    });
+    let add_vid_r = DipRect::xywh(add_folder_r.left - 126.0, y, 118.0, 30.0);
+    let add_vid_act = UiAction::AddVideoFile;
+    draw_primary_button(
+        rt,
+        typo,
+        add_vid_r,
+        t(lang, "wp_add_video"),
+        hovered == Some(&add_vid_act),
+    );
+    hits.push(HitRegion {
+        rect: add_vid_r,
+        action: add_vid_act,
+    });
     draw_text(
         rt,
         t(lang, "wp_drop_hint"),
-        &typo.micro,
-        DipRect::new(
-            fx + 10.0,
-            ctrl_card.top + 58.0,
-            ctrl_card.right - 16.0,
-            ctrl_card.top + 86.0,
-        ),
+        &typo.micro_right,
+        DipRect::new(x + 120.0, y, add_vid_r.left - 12.0, y + 30.0),
         TEXT_MUTED,
     );
-    y += 118.0;
+    y += 30.0 + CARD_GAP;
 
     // 3. Cached 16:9 Thumbnail Grid
     let videos = state.library_videos();
@@ -1459,14 +1455,14 @@ fn draw_taskbar_studio(
 
     // 1. Enable + Hide Border switches (2-column row)
     let half_w = (w - CARD_GAP) * 0.5;
-    let r_en = DipRect::xywh(x, y, half_w, 68.0);
+    let r_en = DipRect::xywh(x, y, half_w, ROW_H);
     let act_en = UiAction::ToggleTaskbar;
     draw_toggle_card(
         rt,
         typo,
         r_en,
         t(lang, "tb_enable"),
-        t(lang, "tb_enable_sub"),
+        "",
         state.config.taskbar.enabled,
         true,
         hovered == Some(&act_en),
@@ -1476,14 +1472,14 @@ fn draw_taskbar_studio(
         action: act_en,
     });
 
-    let r_bd = DipRect::xywh(x + half_w + CARD_GAP, y, half_w, 68.0);
+    let r_bd = DipRect::xywh(x + half_w + CARD_GAP, y, half_w, ROW_H);
     let act_bd = UiAction::ToggleHideBorder;
     draw_toggle_card(
         rt,
         typo,
         r_bd,
         t(lang, "tb_hide_border"),
-        t(lang, "tb_hide_border_sub"),
+        "",
         state.config.taskbar.hide_border,
         state.config.taskbar.enabled,
         hovered == Some(&act_bd),
@@ -1492,7 +1488,7 @@ fn draw_taskbar_studio(
         rect: r_bd,
         action: act_bd,
     });
-    y += 80.0;
+    y += ROW_H + CARD_GAP;
 
     // Auto-Hide compatibility indicator banner
     let autohide_on = state.status.as_ref().is_some_and(|s| s.taskbar_autohide);
@@ -1537,7 +1533,7 @@ fn draw_taskbar_studio(
         ),
         TEXT_PRIMARY,
     );
-    y += 46.0;
+    y += 34.0 + CARD_GAP + SECTION_GAP;
 
     // 2. Context Selector Tabs (7 states)
     draw_text(
@@ -1594,22 +1590,23 @@ fn draw_taskbar_studio(
         64.0,
     );
     fill_rounded(rt, desk, 6.0, rgb(17, 29, 44));
+    let dw = desk.width();
     // Subtle scenic bands so Clear/Acrylic/Blur transparency is visibly clear
     fill_rounded(
         rt,
-        DipRect::xywh(desk.left + 24.0, desk.top + 8.0, 180.0, 48.0),
+        DipRect::xywh(desk.left + dw * 0.04, desk.top + 8.0, dw * 0.24, 48.0),
         24.0,
         rgba(56, 189, 248, 0.25),
     );
     fill_rounded(
         rt,
-        DipRect::xywh(desk.left + 260.0, desk.top + 14.0, 240.0, 42.0),
+        DipRect::xywh(desk.left + dw * 0.38, desk.top + 14.0, dw * 0.26, 42.0),
         20.0,
         rgba(52, 211, 153, 0.20),
     );
     fill_rounded(
         rt,
-        DipRect::xywh(desk.right - 220.0, desk.top + 6.0, 180.0, 50.0),
+        DipRect::xywh(desk.left + dw * 0.70, desk.top + 6.0, dw * 0.24, 50.0),
         24.0,
         rgba(99, 102, 241, 0.22),
     );
@@ -1667,7 +1664,7 @@ fn draw_taskbar_studio(
     y += 120.0;
 
     // 4. Backdrop Style + Color & Opacity Card
-    let style_card = DipRect::xywh(x, y, w, 178.0);
+    let style_card = DipRect::xywh(x, y, w, 156.0);
     draw_card(rt, style_card, false);
 
     draw_text(
@@ -1698,7 +1695,7 @@ fn draw_taskbar_studio(
             rt,
             typo,
             r,
-            style_label(*st),
+            style_label(lang, *st),
             appearance.style == *st,
             hovered == Some(&act),
         );
@@ -1768,7 +1765,7 @@ fn draw_taskbar_studio(
         DipRect::xywh(style_card.right - 74.0, style_card.top + 115.0, 58.0, 24.0),
         TEXT_PRIMARY,
     );
-    y += 190.0;
+    y += 156.0 + CARD_GAP + SECTION_GAP;
 
     draw_taskbar_shape(rt, typo, x, y, w, state, hovered, hits)
 }
@@ -1797,56 +1794,52 @@ fn draw_taskbar_shape(
         DipRect::xywh(x, y, w, 22.0),
         TEXT_PRIMARY,
     );
-    y += 28.0;
+    y += HEADING_STEP;
 
     let half_w = (w - CARD_GAP) * 0.5;
     let toggles = [
-        (
-            UiAction::ToggleShape,
-            "tb_shape",
-            "tb_shape_sub",
-            shape.enabled,
-            tb_on,
-        ),
+        (UiAction::ToggleShape, "tb_shape", shape.enabled, tb_on),
         (
             UiAction::ToggleShapeDynamic,
             "tb_shape_dynamic",
-            "tb_shape_dynamic_sub",
             shape.dynamic,
             shape_on,
         ),
         (
             UiAction::ToggleShapeTray,
             "tb_shape_tray",
-            "tb_shape_tray_sub",
             shape.show_tray,
             shape_on && shape.dynamic,
         ),
         (
             UiAction::ToggleShapeFillMaximized,
             "tb_shape_fill",
-            "tb_shape_fill_sub",
             shape.fill_on_maximize,
             shape_on,
         ),
     ];
-    for (i, (action, title, sub, checked, enabled)) in toggles.into_iter().enumerate() {
+    for (i, (action, title, checked, enabled)) in toggles.into_iter().enumerate() {
         let col = (i % 2) as f32;
         let row = (i / 2) as f32;
-        let r = DipRect::xywh(x + col * (half_w + CARD_GAP), y + row * 76.0, half_w, 68.0);
+        let r = DipRect::xywh(
+            x + col * (half_w + CARD_GAP),
+            y + row * (ROW_H + CARD_GAP),
+            half_w,
+            ROW_H,
+        );
         draw_toggle_card(
             rt,
             typo,
             r,
             t(lang, title),
-            t(lang, sub),
+            "",
             checked,
             enabled,
             hovered == Some(&action),
         );
         hits.push(HitRegion { rect: r, action });
     }
-    y += 152.0;
+    y += 2.0 * (ROW_H + CARD_GAP);
 
     let sliders = [
         (
@@ -1863,18 +1856,18 @@ fn draw_taskbar_shape(
         ),
     ];
     for (kind, label, value, max) in sliders {
-        let card = DipRect::xywh(x, y, w, 58.0);
+        let card = DipRect::xywh(x, y, w, ROW_H);
         draw_card(rt, card, false);
         draw_text(
             rt,
             t(lang, label),
             &typo.label,
-            DipRect::xywh(card.left + 16.0, card.top + 17.0, 260.0, 24.0),
+            DipRect::xywh(card.left + 16.0, card.top, 260.0, ROW_H),
             if shape_on { TEXT_PRIMARY } else { TEXT_MUTED },
         );
         let track = DipRect::xywh(
             card.left + 290.0,
-            card.top + 19.0,
+            card.top + 18.0,
             (card.width() - 388.0).max(120.0),
             20.0,
         );
@@ -1894,10 +1887,10 @@ fn draw_taskbar_shape(
             rt,
             &format!("{value} px"),
             &typo.mono_right,
-            DipRect::xywh(card.right - 84.0, card.top + 17.0, 68.0, 24.0),
-            ACCENT,
+            DipRect::xywh(card.right - 84.0, card.top, 68.0, ROW_H),
+            if shape_on { ACCENT } else { TEXT_MUTED },
         );
-        y += 66.0;
+        y += ROW_H + CARD_GAP;
     }
 
     y + 12.0
@@ -1928,14 +1921,14 @@ fn draw_volume_tweaks(
     );
     y += 30.0;
 
-    let vol_en_r = DipRect::xywh(x, y, w, 62.0);
+    let vol_en_r = DipRect::xywh(x, y, w, ROW_H);
     let vol_en_act = UiAction::ToggleVolume;
     draw_toggle_card(
         rt,
         typo,
         vol_en_r,
         t(lang, "vol_enable"),
-        t(lang, "vol_enable_sub"),
+        "",
         state.config.volume.enabled,
         true,
         hovered == Some(&vol_en_act),
@@ -1944,22 +1937,23 @@ fn draw_volume_tweaks(
         rect: vol_en_r,
         action: vol_en_act,
     });
-    y += 70.0;
+    y += ROW_H + CARD_GAP;
 
     // Step % slider card
-    let step_card = DipRect::xywh(x, y, w, 58.0);
+    let step_card = DipRect::xywh(x, y, w, ROW_H);
     draw_card(rt, step_card, false);
+    let vol_on = state.config.volume.enabled;
     draw_text(
         rt,
         t(lang, "vol_step"),
         &typo.label,
-        DipRect::xywh(step_card.left + 16.0, step_card.top + 17.0, 260.0, 24.0),
-        TEXT_PRIMARY,
+        DipRect::xywh(step_card.left + 16.0, step_card.top, 260.0, ROW_H),
+        if vol_on { TEXT_PRIMARY } else { TEXT_MUTED },
     );
     let step_ratio = ((state.config.volume.step_percent - 1.0) / 9.0).clamp(0.0, 1.0);
     let step_track = DipRect::xywh(
         step_card.left + 290.0,
-        step_card.top + 19.0,
+        step_card.top + 18.0,
         (step_card.width() - 388.0).max(120.0),
         20.0,
     );
@@ -1972,21 +1966,21 @@ fn draw_volume_tweaks(
         rt,
         &format!("{:.1}%", state.config.volume.step_percent),
         &typo.mono_right,
-        DipRect::xywh(step_card.right - 84.0, step_card.top + 17.0, 68.0, 24.0),
-        ACCENT,
+        DipRect::xywh(step_card.right - 84.0, step_card.top, 68.0, ROW_H),
+        if vol_on { ACCENT } else { TEXT_MUTED },
     );
-    y += 66.0;
+    y += ROW_H + CARD_GAP;
 
     // Unmute + Unhook 2-column row
     let half_w = (w - CARD_GAP) * 0.5;
-    let unmute_r = DipRect::xywh(x, y, half_w, 64.0);
+    let unmute_r = DipRect::xywh(x, y, half_w, ROW_H);
     let unmute_act = UiAction::ToggleVolumeUnmute;
     draw_toggle_card(
         rt,
         typo,
         unmute_r,
         t(lang, "vol_unmute"),
-        t(lang, "vol_unmute_sub"),
+        "",
         state.config.volume.unmute_on_scroll_up,
         state.config.volume.enabled,
         hovered == Some(&unmute_act),
@@ -1996,14 +1990,14 @@ fn draw_volume_tweaks(
         action: unmute_act,
     });
 
-    let unhook_r = DipRect::xywh(x + half_w + CARD_GAP, y, half_w, 64.0);
+    let unhook_r = DipRect::xywh(x + half_w + CARD_GAP, y, half_w, ROW_H);
     let unhook_act = UiAction::ToggleVolumeUnhook;
     draw_toggle_card(
         rt,
         typo,
         unhook_r,
         t(lang, "vol_unhook"),
-        t(lang, "vol_unhook_sub"),
+        "",
         state.config.volume.unhook_when_paused,
         state.config.volume.enabled,
         hovered == Some(&unhook_act),
@@ -2012,7 +2006,7 @@ fn draw_volume_tweaks(
         rect: unhook_r,
         action: unhook_act,
     });
-    y += 80.0;
+    y += ROW_H + CARD_GAP + SECTION_GAP;
 
     // Section 2: Opt-in Safe Shell Tweaks
     draw_text(
@@ -2022,9 +2016,9 @@ fn draw_volume_tweaks(
         DipRect::xywh(x, y, w, 24.0),
         TEXT_PRIMARY,
     );
-    y += 28.0;
+    y += HEADING_STEP;
 
-    let tw_master_r = DipRect::xywh(x, y, w, 62.0);
+    let tw_master_r = DipRect::xywh(x, y, w, ROW_SUB_H);
     let tw_master_act = UiAction::ToggleTweaks;
     draw_toggle_card(
         rt,
@@ -2040,17 +2034,17 @@ fn draw_volume_tweaks(
         rect: tw_master_r,
         action: tw_master_act,
     });
-    y += 70.0;
+    y += ROW_SUB_H + CARD_GAP;
 
     let tw_on = state.config.tweaks.enabled;
-    let smart_r = DipRect::xywh(x, y, w, 60.0);
+    let smart_r = DipRect::xywh(x, y, w, ROW_H);
     let smart_act = UiAction::ToggleSmartAutohide;
     draw_toggle_card(
         rt,
         typo,
         smart_r,
         t(lang, "tw_smart_ah"),
-        t(lang, "tw_smart_ah_sub"),
+        "",
         state.config.tweaks.smart_autohide,
         tw_on,
         hovered == Some(&smart_act),
@@ -2059,16 +2053,16 @@ fn draw_volume_tweaks(
         rect: smart_r,
         action: smart_act,
     });
-    y += 68.0;
+    y += ROW_H + CARD_GAP;
 
-    let hide_r = DipRect::xywh(x, y, w, 60.0);
+    let hide_r = DipRect::xywh(x, y, w, ROW_H);
     let hide_act = UiAction::ToggleHideTaskbar;
     draw_toggle_card(
         rt,
         typo,
         hide_r,
         t(lang, "tw_hide_tb"),
-        t(lang, "tw_hide_tb_sub"),
+        "",
         state.config.tweaks.hide_taskbar,
         tw_on,
         hovered == Some(&hide_act),
@@ -2077,24 +2071,17 @@ fn draw_volume_tweaks(
         rect: hide_r,
         action: hide_act,
     });
-    y += 68.0;
+    y += ROW_H + CARD_GAP;
 
     // Taskbar alignment tri-state card
-    let align_r = DipRect::xywh(x, y, w, 62.0);
+    let align_r = DipRect::xywh(x, y, w, ROW_H);
     draw_card(rt, align_r, false);
     draw_text(
         rt,
         t(lang, "tw_align"),
         &typo.label,
-        DipRect::xywh(align_r.left + 16.0, align_r.top + 11.0, w - 280.0, 20.0),
+        DipRect::xywh(align_r.left + 16.0, align_r.top, w - 280.0, ROW_H),
         if tw_on { TEXT_PRIMARY } else { TEXT_MUTED },
-    );
-    draw_text(
-        rt,
-        t(lang, "tw_align_sub"),
-        &typo.body,
-        DipRect::xywh(align_r.left + 16.0, align_r.top + 33.0, w - 280.0, 18.0),
-        if tw_on { TEXT_SECONDARY } else { TEXT_MUTED },
     );
     let aligns = [
         None,
@@ -2104,7 +2091,7 @@ fn draw_volume_tweaks(
     for (i, al) in aligns.iter().enumerate() {
         let br = DipRect::xywh(
             align_r.right - 252.0 + i as f32 * 80.0,
-            align_r.top + 16.0,
+            align_r.top + 13.0,
             74.0,
             30.0,
         );
@@ -2122,24 +2109,17 @@ fn draw_volume_tweaks(
             action: act,
         });
     }
-    y += 70.0;
+    y += ROW_H + CARD_GAP;
 
     // Clock seconds tri-state card
-    let sec_r = DipRect::xywh(x, y, w, 62.0);
+    let sec_r = DipRect::xywh(x, y, w, ROW_H);
     draw_card(rt, sec_r, false);
     draw_text(
         rt,
         t(lang, "tw_seconds"),
         &typo.label,
-        DipRect::xywh(sec_r.left + 16.0, sec_r.top + 11.0, w - 280.0, 20.0),
+        DipRect::xywh(sec_r.left + 16.0, sec_r.top, w - 280.0, ROW_H),
         if tw_on { TEXT_PRIMARY } else { TEXT_MUTED },
-    );
-    draw_text(
-        rt,
-        t(lang, "tw_seconds_sub"),
-        &typo.body,
-        DipRect::xywh(sec_r.left + 16.0, sec_r.top + 33.0, w - 280.0, 18.0),
-        if tw_on { TEXT_SECONDARY } else { TEXT_MUTED },
     );
     let sec_opts = [
         (None, t(lang, "tri_system")),
@@ -2149,7 +2129,7 @@ fn draw_volume_tweaks(
     for (i, (val, lbl)) in sec_opts.iter().enumerate() {
         let br = DipRect::xywh(
             sec_r.right - 252.0 + i as f32 * 80.0,
-            sec_r.top + 16.0,
+            sec_r.top + 13.0,
             74.0,
             30.0,
         );
@@ -2168,7 +2148,7 @@ fn draw_volume_tweaks(
         });
     }
 
-    y + 72.0
+    y + ROW_H + CARD_GAP
 }
 
 // ---------- Screen 5: Pause & Gaming Rules ----------
@@ -2186,14 +2166,14 @@ fn draw_pause_rules(
 ) -> f32 {
     let lang = state.lang();
 
-    let master_r = DipRect::xywh(x, y, w, 66.0);
+    let master_r = DipRect::xywh(x, y, w, ROW_H);
     let master_act = UiAction::TogglePauseMaster;
     draw_toggle_card(
         rt,
         typo,
         master_r,
         t(lang, "pr_enable"),
-        t(lang, "pr_enable_sub"),
+        "",
         state.config.pause.enabled,
         true,
         hovered == Some(&master_act),
@@ -2202,7 +2182,7 @@ fn draw_pause_rules(
         rect: master_r,
         action: master_act,
     });
-    y += 80.0;
+    y += ROW_H + CARD_GAP + SECTION_GAP;
 
     draw_text(
         rt,
@@ -2248,46 +2228,38 @@ fn draw_pause_rules(
     ];
 
     let half_w = (w - CARD_GAP) * 0.5;
-    let row_h = 54.0;
     for (idx, (lbl, val, act)) in triggers.into_iter().enumerate() {
         let col = (idx % 2) as f32;
         let row = (idx / 2) as f32;
         let r = DipRect::xywh(
             x + col * (half_w + CARD_GAP),
-            y + row * (row_h + 10.0),
+            y + row * (ROW_H + CARD_GAP),
             half_w,
-            row_h,
+            ROW_H,
         );
-        draw_card(rt, r, hovered == Some(&act));
-        draw_text(
-            rt,
-            lbl,
-            &typo.label,
-            DipRect::xywh(r.left + 16.0, r.top, r.width() - 78.0, r.height()),
-            if p_on { TEXT_PRIMARY } else { TEXT_MUTED },
-        );
-        draw_toggle(rt, r.right - 58.0, r.top + 16.0, val, p_on);
+        let is_hover = hovered == Some(&act);
+        draw_toggle_card(rt, typo, r, lbl, "", val, p_on, is_hover);
         hits.push(HitRegion {
             rect: r,
             action: act,
         });
     }
-    y += 3.0 * (row_h + 10.0) + 6.0;
+    y += 3.0 * (ROW_H + CARD_GAP);
 
     // Borderless tolerance slider card
-    let tol_card = DipRect::xywh(x, y, w, 60.0);
+    let tol_card = DipRect::xywh(x, y, w, ROW_H);
     draw_card(rt, tol_card, false);
     draw_text(
         rt,
         t(lang, "pr_tolerance"),
         &typo.label,
-        DipRect::xywh(tol_card.left + 16.0, tol_card.top + 18.0, 260.0, 24.0),
-        TEXT_PRIMARY,
+        DipRect::xywh(tol_card.left + 16.0, tol_card.top, 260.0, ROW_H),
+        if p_on { TEXT_PRIMARY } else { TEXT_MUTED },
     );
     let tol_ratio = (state.config.pause.borderless_tolerance_px as f32 / 16.0).clamp(0.0, 1.0);
     let tol_track = DipRect::xywh(
         tol_card.left + 290.0,
-        tol_card.top + 20.0,
+        tol_card.top + 18.0,
         (tol_card.width() - 388.0).max(120.0),
         20.0,
     );
@@ -2300,10 +2272,10 @@ fn draw_pause_rules(
         rt,
         &format!("{} px", state.config.pause.borderless_tolerance_px),
         &typo.mono_right,
-        DipRect::xywh(tol_card.right - 84.0, tol_card.top + 18.0, 68.0, 24.0),
-        ACCENT,
+        DipRect::xywh(tol_card.right - 84.0, tol_card.top, 68.0, ROW_H),
+        if p_on { ACCENT } else { TEXT_MUTED },
     );
-    y += 72.0;
+    y += ROW_H + CARD_GAP;
 
     // Always Pause & Ignore process chip cards
     y = draw_process_chip_card(
@@ -2374,7 +2346,7 @@ fn draw_process_chip_card(
         TEXT_PRIMARY,
     );
 
-    let add_r = DipRect::xywh(card.right - 168.0, card.top + 11.0, 152.0, 28.0);
+    let add_r = DipRect::xywh(card.right - 136.0, card.top + 12.0, 120.0, 28.0);
     let add_act = UiAction::StartAddProcess(target);
     draw_secondary_button(
         rt,
@@ -2457,14 +2429,14 @@ fn draw_system(
     let lang = state.lang();
 
     // 1. Start with Windows toggle
-    let start_r = DipRect::xywh(x, y, w, 68.0);
+    let start_r = DipRect::xywh(x, y, w, ROW_H);
     let start_act = UiAction::ToggleStartWithWindows;
     draw_toggle_card(
         rt,
         typo,
         start_r,
         t(lang, "sys_startup"),
-        t(lang, "sys_startup_sub"),
+        "",
         state.config.general.start_with_windows,
         true,
         hovered == Some(&start_act),
@@ -2473,91 +2445,63 @@ fn draw_system(
         rect: start_r,
         action: start_act,
     });
-    y += 78.0;
+    y += ROW_H + CARD_GAP;
 
-    // 2. Language switcher card
-    let lang_r = DipRect::xywh(x, y, w, 68.0);
+    // 2. Language: follow Windows, or force one.
+    let lang_r = DipRect::xywh(x, y, w, ROW_H);
     draw_card(rt, lang_r, false);
     draw_text(
         rt,
         t(lang, "sys_language"),
         &typo.label,
-        DipRect::xywh(lang_r.left + 16.0, lang_r.top + 13.0, w - 250.0, 20.0),
+        DipRect::xywh(lang_r.left + 16.0, lang_r.top, w - 360.0, ROW_H),
         TEXT_PRIMARY,
     );
-    draw_text(
-        rt,
-        t(lang, "sys_language_sub"),
-        &typo.body,
-        DipRect::xywh(lang_r.left + 16.0, lang_r.top + 36.0, w - 250.0, 18.0),
-        TEXT_SECONDARY,
-    );
-    let vi_r = DipRect::xywh(lang_r.right - 214.0, lang_r.top + 19.0, 98.0, 30.0);
-    let vi_act = UiAction::SetLanguage(UiLanguage::Vi);
-    draw_pill_button(
-        rt,
-        typo,
-        vi_r,
-        "Tiếng Việt",
-        lang == UiLanguage::Vi,
-        hovered == Some(&vi_act),
-    );
-    hits.push(HitRegion {
-        rect: vi_r,
-        action: vi_act,
-    });
-
-    let en_r = DipRect::xywh(lang_r.right - 108.0, lang_r.top + 19.0, 92.0, 30.0);
-    let en_act = UiAction::SetLanguage(UiLanguage::En);
-    draw_pill_button(
-        rt,
-        typo,
-        en_r,
-        "English",
-        lang == UiLanguage::En,
-        hovered == Some(&en_act),
-    );
-    hits.push(HitRegion {
-        rect: en_r,
-        action: en_act,
-    });
-    y += 78.0;
-
-    // 3. Log Level selector
-    let log_r = DipRect::xywh(x, y, w, 62.0);
-    draw_card(rt, log_r, false);
-    draw_text(
-        rt,
-        t(lang, "sys_log_level"),
-        &typo.label,
-        DipRect::xywh(log_r.left + 16.0, log_r.top + 19.0, 260.0, 24.0),
-        TEXT_PRIMARY,
-    );
-    let levels = ["error", "warn", "info", "debug"];
-    for (i, lvl) in levels.iter().enumerate() {
-        let br = DipRect::xywh(
-            log_r.right - 316.0 + i as f32 * 76.0,
-            log_r.top + 16.0,
-            68.0,
-            30.0,
-        );
-        let act = UiAction::SetLogLevel((*lvl).to_string());
+    let options = [
+        (LanguagePref::Auto, t(lang, "lang_auto"), 96.0),
+        (LanguagePref::Vi, "Tiếng Việt", 104.0),
+        (LanguagePref::En, "English", 92.0),
+    ];
+    let mut pill_x = lang_r.right - 16.0 - (96.0 + 104.0 + 92.0) - 2.0 * 8.0;
+    for (pref, label, pill_w) in options {
+        let pill = DipRect::xywh(pill_x, lang_r.top + 13.0, pill_w, 30.0);
+        let act = UiAction::SetLanguage(pref);
         draw_pill_button(
             rt,
             typo,
-            br,
-            lvl,
-            state.config.general.log_level.eq_ignore_ascii_case(lvl),
+            pill,
+            label,
+            state.config.general.language == pref,
             hovered == Some(&act),
         );
         hits.push(HitRegion {
-            rect: br,
+            rect: pill,
             action: act,
         });
+        pill_x += pill_w + 8.0;
     }
-    y += 78.0;
+    y += ROW_H + CARD_GAP;
 
-    // 4. Maintenance & Daemon Controls (2x2 button grid)
+    // 3. Diagnostic log file: off by default, read when wisp starts.
+    let log_r = DipRect::xywh(x, y, w, ROW_SUB_H);
+    let log_act = UiAction::ToggleLogging;
+    draw_toggle_card(
+        rt,
+        typo,
+        log_r,
+        t(lang, "sys_logging"),
+        t(lang, "sys_logging_sub"),
+        state.config.logging.enabled,
+        true,
+        hovered == Some(&log_act),
+    );
+    hits.push(HitRegion {
+        rect: log_r,
+        action: log_act,
+    });
+    y += ROW_SUB_H + CARD_GAP + SECTION_GAP;
+
+    // 4. Tools: one row; "open log" only once a log file exists.
     draw_text(
         rt,
         t(lang, "sys_actions"),
@@ -2565,19 +2509,21 @@ fn draw_system(
         DipRect::xywh(x, y, w, 24.0),
         TEXT_PRIMARY,
     );
-    y += 30.0;
+    y += HEADING_STEP;
 
-    let half_w = (w - CARD_GAP) * 0.5;
     let actions = [
-        (t(lang, "btn_open_cfg"), UiAction::OpenConfigFolder, false),
-        (t(lang, "btn_open_log"), UiAction::OpenLogFile, false),
-        (t(lang, "btn_reset"), UiAction::ResetDefaults, true),
-        (t(lang, "btn_restart"), UiAction::RestartDaemon, false),
+        Some((t(lang, "btn_open_cfg"), UiAction::OpenConfigFolder, false)),
+        state
+            .log_path
+            .exists()
+            .then_some((t(lang, "btn_open_log"), UiAction::OpenLogFile, false)),
+        Some((t(lang, "btn_restart"), UiAction::RestartDaemon, false)),
+        Some((t(lang, "btn_reset"), UiAction::ResetDefaults, true)),
     ];
-    for (idx, (lbl, act, is_danger)) in actions.into_iter().enumerate() {
-        let col = (idx % 2) as f32;
-        let row = (idx / 2) as f32;
-        let br = DipRect::xywh(x + col * (half_w + CARD_GAP), y + row * 48.0, half_w, 38.0);
+    let count = actions.iter().flatten().count() as f32;
+    let btn_w = (w - CARD_GAP * (count - 1.0)) / count;
+    for (idx, (lbl, act, is_danger)) in actions.into_iter().flatten().enumerate() {
+        let br = DipRect::xywh(x + idx as f32 * (btn_w + CARD_GAP), y, btn_w, 36.0);
         let is_hover = hovered == Some(&act);
         if is_danger {
             fill_rounded(
@@ -2600,37 +2546,36 @@ fn draw_system(
             action: act,
         });
     }
-    y += 108.0;
+    y += 36.0 + CARD_GAP;
 
-    // 5. Architecture & Config Path Summary Card
-    let arch = DipRect::xywh(x, y, w, 108.0);
-    draw_card(rt, arch, false);
-    draw_text(
-        rt,
-        t(lang, "sys_arch_title"),
-        &typo.label,
-        DipRect::xywh(arch.left + 16.0, arch.top + 14.0, w - 32.0, 20.0),
-        ACCENT,
+    let path_line = format!(
+        "{}: {}",
+        t(lang, "sys_config_path"),
+        state.config_path.display()
     );
-    draw_text(
-        rt,
-        t(lang, "sys_arch_body"),
-        &typo.body_wrap,
-        DipRect::xywh(arch.left + 16.0, arch.top + 38.0, w - 32.0, 34.0),
-        TEXT_SECONDARY,
-    );
-    let path_line = format!("Config: {}", state.config_path.display());
     draw_text(
         rt,
         &path_line,
         &typo.mono,
-        DipRect::xywh(arch.left + 16.0, arch.top + 78.0, w - 32.0, 18.0),
+        DipRect::xywh(x, y, w, 18.0),
         TEXT_MUTED,
     );
-    y + 120.0
+    y + 18.0 + CARD_GAP
 }
 
 // ---------- Reusable Direct2D Fluent Primitives ----------
+
+/// `45s`, `12m 05s`, `3h 07m`: short enough for the status line in both languages.
+fn format_uptime(secs: u64) -> String {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m:02}m")
+    } else if m > 0 {
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{s}s")
+    }
+}
 
 fn draw_card(rt: &ID2D1RenderTarget, rect: DipRect, hovered: bool) {
     fill_rounded(
@@ -2664,20 +2609,34 @@ fn draw_toggle_card(
     hovered: bool,
 ) {
     draw_card(rt, rect, hovered && enabled);
-    draw_text(
-        rt,
-        title,
-        &typo.label,
-        DipRect::xywh(rect.left + 16.0, rect.top + 13.0, rect.width() - 82.0, 20.0),
-        if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
-    );
-    draw_text(
-        rt,
-        subtitle,
-        &typo.body,
-        DipRect::xywh(rect.left + 16.0, rect.top + 36.0, rect.width() - 82.0, 18.0),
-        if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
-    );
+    let text_w = rect.width() - 82.0;
+    let title_color = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    if subtitle.is_empty() {
+        draw_text(
+            rt,
+            title,
+            &typo.label,
+            DipRect::xywh(rect.left + 16.0, rect.top, text_w, rect.height()),
+            title_color,
+        );
+    } else {
+        // Label (20) + 2 + helper line (18), centred as one block.
+        let top = rect.top + (rect.height() - 40.0) * 0.5;
+        draw_text(
+            rt,
+            title,
+            &typo.label,
+            DipRect::xywh(rect.left + 16.0, top, text_w, 20.0),
+            title_color,
+        );
+        draw_text(
+            rt,
+            subtitle,
+            &typo.body,
+            DipRect::xywh(rect.left + 16.0, top + 22.0, text_w, 18.0),
+            if enabled { TEXT_SECONDARY } else { TEXT_MUTED },
+        );
+    }
     draw_toggle(
         rt,
         rect.right - 58.0,

@@ -60,7 +60,6 @@ pub const ACCENT_SUBTLE: D2D1_COLOR_F = rgba(56, 189, 248, 0.16);
 pub const SUCCESS: D2D1_COLOR_F = rgb(52, 211, 153);
 pub const SUCCESS_BG: D2D1_COLOR_F = rgba(52, 211, 153, 0.14);
 pub const WARNING: D2D1_COLOR_F = rgb(251, 191, 36);
-pub const WARNING_BG: D2D1_COLOR_F = rgba(251, 191, 36, 0.14);
 pub const DANGER: D2D1_COLOR_F = rgb(248, 113, 113);
 pub const DANGER_BG: D2D1_COLOR_F = rgba(248, 113, 113, 0.14);
 

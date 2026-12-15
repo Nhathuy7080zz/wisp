@@ -11,9 +11,10 @@ pub mod win32;
 
 pub use color::RgbaColor;
 pub use config::{
-    GeneralConfig, MonitorWallpaperConfig, PauseConfig, ScaleMode, ShapeMargins,
-    TASKBAR_SHAPE_MAX_PX, TaskbarAlignment, TaskbarAppearance, TaskbarConfig, TaskbarShapeConfig,
-    TaskbarStyle, TweaksConfig, UiLanguage, VolumeConfig, WallpaperConfig, WispConfig,
+    GeneralConfig, LanguagePref, LoggingConfig, MonitorWallpaperConfig, PauseConfig, ScaleMode,
+    ShapeMargins, TASKBAR_SHAPE_MAX_PX, TaskbarAlignment, TaskbarAppearance, TaskbarConfig,
+    TaskbarShapeConfig, TaskbarStyle, TweaksConfig, UiLanguage, VolumeConfig, WallpaperConfig,
+    WispConfig,
 };
 pub use error::ConfigError;
 pub use geometry::{MonitorInfo, Rect, is_taskbar_revealed};

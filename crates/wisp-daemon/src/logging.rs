@@ -82,13 +82,22 @@ fn open_rotated_log_file() -> Option<Arc<Mutex<File>>> {
         .map(|f| Arc::new(Mutex::new(f)))
 }
 
-/// Initializes structured tracing to `%LOCALAPPDATA%\wisp\wisp.log` (and optionally stderr in debug/CLI runs).
-pub fn init_logging(default_level: &str, mirror_stderr: bool) {
+/// Initializes structured tracing. With neither the log file nor stderr wanted (the default for a
+/// normal run) no subscriber is installed: nothing touches the disk and every `tracing` call site
+/// is cached as disabled, so log arguments are never formatted.
+pub fn init_logging(level: &str, to_file: bool, mirror_stderr: bool) {
+    if !to_file && !mirror_stderr {
+        return;
+    }
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(format!("wisp={default_level},wisp_wallpaper={default_level},wisp_taskbar={default_level},wisp_volume={default_level},wisp_pause={default_level},wisp_tweaks={default_level},warn")));
+        .unwrap_or_else(|_| EnvFilter::new(format!("wisp={level},wisp_wallpaper={level},wisp_taskbar={level},wisp_volume={level},wisp_pause={level},wisp_tweaks={level},warn")));
 
     let factory = LogWriterFactory {
-        file: open_rotated_log_file(),
+        file: if to_file {
+            open_rotated_log_file()
+        } else {
+            None
+        },
         mirror_stderr,
     };
 

@@ -29,6 +29,10 @@ struct CliArgs {
     soak_test: bool,
     restore: bool,
     wait_pid: Option<u32>,
+    /// `--log`: write the log file even when `[logging] enabled = false`.
+    log: bool,
+    /// `--debug`: write the log file at debug level.
+    debug: bool,
 }
 
 fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
@@ -38,6 +42,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
     let mut soak_test = false;
     let mut restore = false;
     let mut wait_pid: Option<u32> = None;
+    let mut log = false;
+    let mut debug = false;
 
     let mut iter = args.into_iter().skip(1);
     while let Some(arg) = iter.next() {
@@ -57,11 +63,13 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
             "--smoke-test" => smoke_test = true,
             "--soak-test" => soak_test = true,
             "--restore" => restore = true,
+            "--log" => log = true,
+            "--debug" => debug = true,
             "--help" | "-h" => {
                 println!(
                     "wisp {} — Ultra-lightweight Windows desktop customization daemon\n\n\
                      USAGE:\n    wisp [OPTIONS]\n\n\
-                     OPTIONS:\n    --config <PATH>   Path to wisp.toml\n    --wait-pid <PID>  Wait for previous daemon PID to exit before starting\n    --check-config    Validate wisp.toml and exit\n    --smoke-test      Initialize all engines and exit cleanly\n    --soak-test       Run 25 pause/resume cycles and verify zero handle leaks\n    --restore         Restore any persisted shell tweaks and exit\n    -h, --help        Show this help message",
+                     OPTIONS:\n    --config <PATH>   Path to wisp.toml\n    --wait-pid <PID>  Wait for previous daemon PID to exit before starting\n    --check-config    Validate wisp.toml and exit\n    --smoke-test      Initialize all engines and exit cleanly\n    --soak-test       Run 25 pause/resume cycles and verify zero handle leaks\n    --restore         Restore any persisted shell tweaks and exit\n    --log             Write %LOCALAPPDATA%\\wisp\\wisp.log (off by default)\n    --debug           Same as --log, at debug level\n    -h, --help        Show this help message",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -77,6 +85,8 @@ fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
         soak_test,
         restore,
         wait_pid,
+        log,
+        debug,
     })
 }
 
@@ -123,11 +133,17 @@ fn main() -> Result<()> {
     }
 
     let mirror_stderr = cfg!(debug_assertions) || cli.smoke_test || cli.soak_test;
-    logging::init_logging(&config.general.log_level, mirror_stderr);
+    let log_to_file = config.logging.enabled || cli.log || cli.debug;
+    let log_level = if cli.debug {
+        "debug"
+    } else {
+        config.logging.level.as_str()
+    };
+    logging::init_logging(log_level, log_to_file, mirror_stderr);
     info!(
         version = env!("CARGO_PKG_VERSION"),
         dpi_per_monitor_v2 = dpi_v2_ok,
-        log_file = %logging::log_file_path().display(),
+        log_to_file,
         config = %cli.config_path.display(),
         "starting wisp daemon"
     );
@@ -149,6 +165,13 @@ fn main() -> Result<()> {
             config_path: cli.config_path,
             smoke_test: cli.smoke_test,
             soak_test: cli.soak_test,
+            log_flag: if cli.debug {
+                Some("--debug")
+            } else if cli.log {
+                Some("--log")
+            } else {
+                None
+            },
         },
         config,
     )
@@ -170,6 +193,13 @@ mod tests {
         assert_eq!(cli.config_path, PathBuf::from("custom.toml"));
         assert!(cli.check_config);
         assert!(!cli.smoke_test);
+        assert!(
+            !cli.log && !cli.debug,
+            "file logging stays off unless asked"
+        );
+
+        let cli = parse_args(["wisp".to_string(), "--debug".to_string()]).unwrap();
+        assert!(cli.debug);
     }
 
     #[test]
